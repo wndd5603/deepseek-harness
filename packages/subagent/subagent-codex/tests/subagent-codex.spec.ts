@@ -7,11 +7,12 @@ import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import * as yaml from 'js-yaml'
+import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 import { describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import type {
@@ -405,7 +406,7 @@ describe('task admission and package contracts', () => {
       )
     }
 
-    const parsed = yaml.load(readFileSync(resolve(root, manifest.dsh!.bundle!.patch!), 'utf8'))
+    const parsed = parseEntryYaml(readFileSync(resolve(root, manifest.dsh!.bundle!.patch!), 'utf8'))
     expect(parsed).toEqual([{ insert: [
       { id: 'subagent-codex', name: '@deepseek-ai/dsh-subagent-codex' },
       { id: 'tool-subagent-codex', name: '@deepseek-ai/dsh-tool-subagent', config: {
@@ -429,40 +430,41 @@ describe('task admission and package contracts', () => {
 
   it('registers the default descriptor, validates config, and unregisters on HMR', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
-    await ctx.plugin(LocalSubprocessRuntime)
-    const fiber = await ctx.plugin(codex, {})
+    await ctx.use(SubagentRuntime)
+    await ctx.use(LocalSubprocessRuntime)
+    const fiber = await ctx.use(codex, {})
     const provider = ctx.subagents.getProvider('codex')!
     expect(provider).toMatchObject({
       name: 'codex',
       capabilities: {
         agentPreset: false,
-        outputSchema: false,
         depthLimit: false,
       },
       inheritsParentContext: false,
     })
-    expect(ctx.subagents.list()).toEqual(['codex'])
+    expect(ctx.subagents.getProvider('codex')).toBeDefined()
     await fiber.dispose()
-    expect(ctx.subagents.list()).toEqual([])
+    expect(ctx.subagents.getProvider('codex')).toBeUndefined()
 
     for (const disposeGraceMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      await expect(ctx.plugin(codex, { disposeGraceMs }))
+      await expect(ctx.use(codex, { disposeGraceMs }))
         .rejects.toThrow('disposeGraceMs must be a positive finite number')
     }
-    await expect(ctx.plugin(codex, { disposeGraceMs: MAX_TIMER_DELAY_MS + 1 }))
+    await expect(ctx.use(codex, { disposeGraceMs: MAX_TIMER_DELAY_MS + 1 }))
       .rejects.toThrow(`disposeGraceMs must be no greater than ${MAX_TIMER_DELAY_MS}`)
     await ctx.fiber.dispose()
   })
 
   it('keeps named instances, runs, and HMR ownership isolated', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
-    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.use(SubagentRuntime)
+    await ctx.use(LocalSubprocessRuntime)
     const safeChild = fakeChild()
     const bypassChild = fakeChild()
     const spawnSpecs: SubprocessSpawnSpec[] = []
@@ -480,21 +482,22 @@ describe('task admission and package contracts', () => {
     ctx.on('subagent/start', info => void started.push(info.provider))
     ctx.on('subagent/end', info => void ended.push(info.provider))
     ctx.on('subagent/provider-removed', providerName => void removed.push(providerName))
-    const safeFiber = await ctx.plugin(codex, {
+    const safeFiber = await ctx.use(codex, {
       providerName: 'codex-safe',
       model: 'codex-safe-model',
       env: { DSH_CODEX_INSTANCE: 'safe' },
       permissionMode: 'never',
       disposeGraceMs: 11,
     })
-    const bypassFiber = await ctx.plugin(codex, {
+    const bypassFiber = await ctx.use(codex, {
       providerName: 'codex-bypass',
       model: 'codex-bypass-model',
       env: { DSH_CODEX_INSTANCE: 'bypass' },
       permissionMode: 'dangerously-bypass-approvals-and-sandbox',
       disposeGraceMs: 29,
     })
-    expect(ctx.subagents.list()).toEqual(['codex-safe', 'codex-bypass'])
+    expect(ctx.subagents.getProvider('codex-safe')).toBeDefined()
+    expect(ctx.subagents.getProvider('codex-bypass')).toBeDefined()
     expect(added).toEqual(['codex-safe', 'codex-bypass'])
 
     const safeController = new AbortController()
@@ -521,7 +524,8 @@ describe('task admission and package contracts', () => {
       bypassStarting,
     ])
     await safeFiber.dispose()
-    expect(ctx.subagents.list()).toEqual(['codex-bypass'])
+    expect(ctx.subagents.getProvider('codex-bypass')).toBeDefined()
+    expect(ctx.subagents.getProvider('codex-safe')).toBeUndefined()
     expect(removed).toEqual(['codex-safe'])
     await expect(startExternalActivation(ctx, 'codex-safe', request()))
       .rejects.toMatchObject({ code: 'NO_PROVIDER' })
@@ -563,20 +567,20 @@ describe('task admission and package contracts', () => {
 
   it('rejects duplicate provider names without replacing the first instance', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
-    await ctx.plugin(LocalSubprocessRuntime)
-    const firstFiber = await ctx.plugin(codex, {
+    await ctx.use(SubagentRuntime)
+    await ctx.use(LocalSubprocessRuntime)
+    const firstFiber = await ctx.use(codex, {
       providerName: 'codex-duplicate',
     })
     const first = ctx.subagents.getProvider('codex-duplicate')
-    await expect(ctx.plugin(codex, {
+    await expect(ctx.use(codex, {
       providerName: 'codex-duplicate',
       permissionMode: 'dangerously-bypass-approvals-and-sandbox',
     })).rejects.toMatchObject({ code: 'DUPLICATE_PROVIDER' })
     expect(ctx.subagents.getProvider('codex-duplicate')).toBe(first)
-    expect(ctx.subagents.list()).toEqual(['codex-duplicate'])
     await firstFiber.dispose()
     await ctx.fiber.dispose()
   })
@@ -600,10 +604,11 @@ describe('task admission and package contracts', () => {
 
   it('resolves the safe permission default when apply is called directly', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
-    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.use(SubagentRuntime)
+    await ctx.use(LocalSubprocessRuntime)
     const child = fakeChild()
     vi.spyOn(ctx.subprocess, 'spawn').mockReturnValue(child.handle)
     codex.apply(ctx, { env: {}, disposeGraceMs: 3_000 })
@@ -697,11 +702,12 @@ describe('task admission and package contracts', () => {
   it.each([false, true])('rejects a missing parent directory before spawning (cancelled: %s)', async (cancelled) => {
     const ctx = new Context()
     try {
-      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
       await mountWorkingDirectoryFixture(ctx)
-      await ctx.plugin(SubagentRuntime)
-      await ctx.plugin(LocalSubprocessRuntime)
-      await ctx.plugin(codex, {})
+      await ctx.use(SubagentRuntime)
+      await ctx.use(LocalSubprocessRuntime)
+      await ctx.use(codex, {})
       const spawn = vi.spyOn(ctx.subprocess, 'spawn')
       const controller = new AbortController()
       if (cancelled) controller.abort()
@@ -2172,17 +2178,18 @@ describe('run lifecycle and quiescence', () => {
 
   it('uses the registered provider config and logs flattened errors', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
-    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.use(SubagentRuntime)
+    await ctx.use(LocalSubprocessRuntime)
     const child = fakeChild()
     const spawn = vi.spyOn(ctx.subprocess, 'spawn').mockReturnValue(child.handle)
     const warnings: string[] = []
     ctx.logger.warn = ((message: unknown) => {
       warnings.push(String(message))
     }) as typeof ctx.logger.warn
-    await ctx.plugin(codex, {
+    await ctx.use(codex, {
       providerName: 'codex-diagnostic',
       model: 'codex-diagnostic-model',
       env: { OPENAI_API_KEY: 'fake' },

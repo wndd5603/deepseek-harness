@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Revisão de autorização automática",
-    "description": "Adicione um modo de permissão Auto review que usa o modelo para avaliar a autorização antes de cada chamada de ferramenta.",
+    "title": "Modo de permissão automático",
+    "description": "Adiciona o modo automático, que usa um modelo para avaliar automaticamente se as ações do agente são perigosas antes da execução.",
     "detail": "docs/DETAIL.md"
   }
 }

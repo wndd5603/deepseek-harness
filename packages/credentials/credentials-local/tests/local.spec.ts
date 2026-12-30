@@ -30,7 +30,7 @@ async function tempDir(): Promise<string> {
 
 async function boot(config: ConstructorParameters<typeof LocalCredentialProvider>[1]): Promise<Context> {
   const ctx = new Context()
-  const fiber = ctx.plugin(LocalCredentialProvider, config)
+  const fiber = ctx.use(LocalCredentialProvider, config)
   cleanups.push(async () => {
     await fiber.dispose()
   })
@@ -59,6 +59,32 @@ describe('resolveSpec', () => {
 })
 
 describe('layering and reads', () => {
+  it.each([
+    ['plain', '•'.repeat(5)],
+    ['abcdefghijklmnop', '•'.repeat(16)],
+    ['abcdefghijklmnopq', `abcde${'•'.repeat(8)}nopq`],
+    ['sk-abcdefghijklmn', '•'.repeat(17)],
+    ['sk-abcdefghijklmnop', '•'.repeat(19)],
+    ['sk-abcdefghijklmnopq', `sk-abcde${'•'.repeat(8)}nopq`],
+    ['vendor_abcdefghijklmnopq', `vendor_abcde${'•'.repeat(8)}nopq`],
+    ['sk-proj-abcdefghijklmnopq', `sk-proj-${'•'.repeat(13)}nopq`],
+    ['abc-def_abcdefghijklmnopq', `abc-def_a${'•'.repeat(12)}nopq`],
+    ['abcdefghijklmnop-', '•'.repeat(17)],
+    ['😀'.repeat(16), '•'.repeat(16)],
+    ['😀'.repeat(17), `${'😀'.repeat(5)}${'•'.repeat(8)}${'😀'.repeat(4)}`],
+    [`sk-${'😀'.repeat(17)}`, `sk-${'😀'.repeat(5)}${'•'.repeat(8)}${'😀'.repeat(4)}`],
+    ['😀_abcdefghijklmno😀😀', `😀_abcde${'•'.repeat(8)}no😀😀`],
+  ])('describes only the masked preview for %s', async (value, masked) => {
+    const dir = await tempDir()
+    const ctx = await boot({ path: join(dir, '.credentials.yaml'), watch: false })
+    await ctx.credentials.set(KEY, value)
+    const info = await ctx.credentials.describe(KEY)
+    expect(info).toEqual({ configured: true, source: 'file', writable: true, masked })
+    expect(Array.from(masked)).toHaveLength(Array.from(value).length)
+    expect(JSON.stringify(info)).not.toContain(value)
+    expect(await ctx.credentials.resolve(KEY)).toEqual({ value, source: 'file' })
+  })
+
   it('treats an absent file as an empty writable store', async () => {
     const dir = await tempDir()
     const ctx = await boot({ path: join(dir, '.credentials.yaml'), watch: false })
@@ -73,7 +99,7 @@ describe('layering and reads', () => {
     const ctx = await boot({ path, watch: false })
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'plain', source: 'file' })
     expect(await ctx.credentials.resolve(OTHER)).toEqual({ value: 'with space', source: 'file' })
-    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true })
+    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true, masked: '•'.repeat(5) })
   })
 
   it('lets the managed file win over a non-empty process environment', async () => {
@@ -83,7 +109,7 @@ describe('layering and reads', () => {
     const ctx = await boot({ path, watch: false })
     vi.stubEnv('DSH_CRED_TEST', 'from-env')
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'from-file', source: 'file' })
-    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true })
+    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true, masked: '•'.repeat(9) })
   })
 
   it('treats an empty environment value as absent, falling through to the file', async () => {
@@ -93,7 +119,7 @@ describe('layering and reads', () => {
     const ctx = await boot({ path, watch: false })
     vi.stubEnv('DSH_CRED_TEST', '')
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'stored', source: 'file' })
-    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true })
+    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true, masked: '•'.repeat(6) })
   })
 
   it('fails boot loud when the document exists but cannot be read', async () => {
@@ -101,7 +127,7 @@ describe('layering and reads', () => {
     const path = join(dir, 'occupied')
     await mkdir(path)
     const ctx = new Context()
-    await expect(ctx.plugin(LocalCredentialProvider, { path, watch: false })).rejects.toThrow()
+    await expect(ctx.use(LocalCredentialProvider, { path, watch: false })).rejects.toThrow()
   })
 })
 
@@ -114,7 +140,7 @@ describe('layer ladder', () => {
   ): Promise<Context> {
     const ctx = new Context()
     ctx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, createLaunchEnvironmentSnapshot(layers))
-    const fiber = ctx.plugin(LocalCredentialProvider, { path, watch: false })
+    const fiber = ctx.use(LocalCredentialProvider, { path, watch: false })
     cleanups.push(async () => { await fiber.dispose() })
     await fiber
     return ctx
@@ -131,7 +157,7 @@ describe('layer ladder', () => {
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'stored', source: 'file' })
     // A key sitting in the user's .env does not make the stored one
     // unwritable.
-    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true })
+    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true, masked: '•'.repeat(6) })
     await expect(ctx.credentials.set(KEY, 'rotated')).resolves.toBeUndefined()
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'rotated', source: 'file' })
   })
@@ -145,8 +171,10 @@ describe('layer ladder', () => {
     expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'env', writable: true })
     await ctx.credentials.set(KEY, 'stored')
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'stored', source: 'file' })
+    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true, masked: '•'.repeat(6) })
     await ctx.credentials.unset(KEY)
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'from-launch', source: 'env' })
+    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'env', writable: true })
   })
 
   it('serves the user .env only when nothing is stored', async () => {
@@ -187,7 +215,7 @@ describe('layer ladder', () => {
     const ctx = new Context()
     // Before the contents are read at all: serving secrets out of a
     // world-readable file would make the 0600 the provider writes meaningless.
-    await expect(ctx.plugin(LocalCredentialProvider, { path, watch: false }))
+    await expect(ctx.use(LocalCredentialProvider, { path, watch: false }))
       .rejects.toThrow(/readable beyond its owner \(mode 644\)/)
   })
 
@@ -199,14 +227,14 @@ describe('layer ladder', () => {
     // reached at all is a misconfiguration: the parent is a file, so the
     // check fails with ENOTDIR rather than concluding "no credentials yet".
     const ctx = new Context()
-    await expect(ctx.plugin(LocalCredentialProvider, { path: join(notADirectory, '.credentials.yaml'), watch: false }))
+    await expect(ctx.use(LocalCredentialProvider, { path: join(notADirectory, '.credentials.yaml'), watch: false }))
       .rejects.toThrow(/ENOTDIR/)
   })
 
   it('propagates a permission check rejected before the OS lookup', async () => {
     const dir = await tempDir()
     const ctx = new Context()
-    await expect(ctx.plugin(LocalCredentialProvider, { path: join(dir, '.credentials\0.yaml'), watch: false }))
+    await expect(ctx.use(LocalCredentialProvider, { path: join(dir, '.credentials\0.yaml'), watch: false }))
       .rejects.toMatchObject({ code: 'ERR_INVALID_ARG_VALUE' })
   })
 
@@ -218,7 +246,7 @@ describe('layer ladder', () => {
     // rather than silently serve nothing.
     await mkdir(path, { mode: 0o700 })
     const ctx = new Context()
-    await expect(ctx.plugin(LocalCredentialProvider, { path, watch: false })).rejects.toThrow(/EISDIR/)
+    await expect(ctx.use(LocalCredentialProvider, { path, watch: false })).rejects.toThrow(/EISDIR/)
   })
 
   it('keeps the managed store writable when the inherited environment also names it', async () => {
@@ -230,9 +258,10 @@ describe('layer ladder', () => {
       { source: 'user-env', path: '/home/.dsh/.env', values: { DSH_CRED_TEST: 'from-user-env' } },
     ])
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'stored', source: 'file' })
-    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true })
+    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true, masked: '•'.repeat(6) })
     await expect(ctx.credentials.set(KEY, 'next')).resolves.toBeUndefined()
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'next', source: 'file' })
+    expect(await ctx.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true, masked: '•'.repeat(4) })
   })
 })
 
@@ -258,18 +287,19 @@ describe('document validation', () => {
       /pre-release flat layout/],
     ['a future version', 'version: 2\nrefs: {}\n', /this build reads version 1/],
     ['a non-mapping refs section', 'version: 1\nrefs: nope\n', /"refs" .* must be a mapping/],
-    ['a key that is not a POSIX identifier', 'version: 1\nrefs:\n  not-a-ref: value\n', /credential ref/],
+    ['a key that is not a POSIX identifier', 'version: 1\nrefs:\n  not-a-ref: value\n',
+      /under "refs" in .* at line 3, column 3 has a name that is not a credential reference/],
     ['a non-string value', 'version: 1\nrefs:\n  DSH_CRED_TEST: 123\n', /must be a string/],
     ['an empty value', 'version: 1\nrefs:\n  DSH_CRED_TEST: ""\n', /is empty/],
     ['a record key that is not scoped', 'version: 1\nrecords:\n  codex:\n    kind: grant\n    payload: 1\n',
-      /must be "<scope>\/<id>"/],
+      /under "records" in .* at line 3, column 3 has a name that is not of the form "<scope>\/<id>"/],
     ['a record that is not a mapping', 'version: 1\nrecords:\n  llm-pi-ai/codex: token\n',
       /record "llm-pi-ai\/codex" .* must be a mapping/],
     ['a record with no kind', 'version: 1\nrecords:\n  llm-pi-ai/codex:\n    payload: 1\n', /has no kind/],
     ['a record with an unknown kind', 'version: 1\nrecords:\n  llm-pi-ai/codex:\n    kind: token\n',
-      /unknown kind "token"/],
+      /has an unknown kind; expected "api-key" or "grant"/],
     ['a record with an unknown field', 'version: 1\nrecords:\n  llm-pi-ai/codex:\n    kind: grant\n'
-      + '    payload: 1\n    extra: 2\n', /unknown field "extra"/],
+      + '    payload: 1\n    extra: 2\n', /has an unknown field at line 6, column 5; allowed fields: kind, payload/],
     ['a grant with no payload', 'version: 1\nrecords:\n  llm-pi-ai/codex:\n    kind: grant\n', /has no payload/],
     // YAML spells values JSON has none for. The seam promises an owner its
     // payload comes back exactly as written, which a lossy round trip breaks.
@@ -285,12 +315,13 @@ describe('document validation', () => {
       + '    env:\n      AWS_PROFILE: ""\n', /env "AWS_PROFILE" .* must be a non-empty string/],
     ['duplicate keys', 'version: 1\nrefs:\n  DSH_CRED_TEST: one\n  DSH_CRED_TEST: two\n', /invalid document/],
     ['malformed yaml', 'DSH_CRED_TEST: "unterminated\n', /invalid document/],
+    ['an alias without an anchor', 'version: 1\nrefs:\n  DSH_CRED_TEST: *unquoted\n', /holds YAML aliases that cannot be resolved/],
   ])('fails boot on %s', async (_case, text, message) => {
     const dir = await tempDir()
     const path = join(dir, '.credentials.yaml')
     await writeCredentials(path, text)
     const ctx = new Context()
-    await expect(ctx.plugin(LocalCredentialProvider, { path, watch: false })).rejects.toThrow(message)
+    await expect(ctx.use(LocalCredentialProvider, { path, watch: false })).rejects.toThrow(message)
   })
 
   it('never puts a credential value in a diagnostic', async () => {
@@ -303,7 +334,7 @@ describe('document validation', () => {
     await writeCredentials(path, `DSH_CRED_TEST: "${secret}\n`)
     let failure: unknown
     try {
-      await new Context().plugin(LocalCredentialProvider, { path, watch: false })
+      await new Context().use(LocalCredentialProvider, { path, watch: false })
     } catch (error) {
       failure = error
     }
@@ -314,7 +345,7 @@ describe('document validation', () => {
     expect((failure as Error).stack ?? '').not.toContain(secret)
   })
 
-  it('boots past an unknown top-level key, warns by name, and keeps it through a write', async () => {
+  it('boots past an unknown top-level key, warns with the count, and keeps it through a write', async () => {
     const dir = await tempDir()
     const path = join(dir, '.credentials.yaml')
     vi.stubEnv('GITLAB_TOKEN', '')
@@ -322,15 +353,16 @@ describe('document validation', () => {
       + 'refs:\n  DSH_CRED_TEST: sk-file\n')
     const ctx = new Context()
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
-    const fiber = ctx.plugin(LocalCredentialProvider, { path, watch: false })
+    const fiber = ctx.use(LocalCredentialProvider, { path, watch: false })
     cleanups.push(async () => {
       await fiber.dispose()
     })
     await fiber
     expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'sk-file', source: 'file' })
     expect(await ctx.credentials.resolve(credentialRef('GITLAB_TOKEN'))).toBeUndefined()
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('ignoring unknown top-level'), '"GITLAB_TOKEN", "ACCOUNT_ID"', path)
-    expect(JSON.stringify(warn.mock.calls)).not.toContain('glpat-secret')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('ignoring %d unknown top-level'), 2, 'keys', path)
+    // A key may be a value written in the wrong place, so neither names nor values are logged.
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/glpat-secret|GITLAB_TOKEN|ACCOUNT_ID/)
     await ctx.credentials.set(OTHER, 'sk-other')
     expect(await readFile(path, 'utf8')).toBe(
       'version: 1\nGITLAB_TOKEN: glpat-secret\nACCOUNT_ID: 9007199254740993\n'
@@ -382,7 +414,7 @@ describe('document writes', () => {
     const reread = await boot({ path, watch: false })
     expect(await reread.credentials.resolve(KEY)).toEqual({ value: multiLine, source: 'file' })
     expect(await reread.credentials.resolve(OTHER)).toEqual({ value: mixedQuotes, source: 'file' })
-    expect(await reread.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true })
+    expect(await reread.credentials.describe(KEY)).toEqual({ configured: true, source: 'file', writable: true, masked: `line ${'•'.repeat(8)} two` })
   })
 
   it('unsets only the owning entry, with its own annotation, and keeps an absent unset silent', async () => {
@@ -462,7 +494,7 @@ describe('document writes', () => {
   it('refuses writes after disposal', async () => {
     const dir = await tempDir()
     const ctx = new Context()
-    const fiber = ctx.plugin(LocalCredentialProvider, { path: join(dir, '.credentials.yaml'), watch: false })
+    const fiber = ctx.use(LocalCredentialProvider, { path: join(dir, '.credentials.yaml'), watch: false })
     await fiber
     // Capture the handle first: disposal also removes the ctx.credentials service.
     const service = ctx.credentials
@@ -488,8 +520,11 @@ describe('real hot reload', () => {
 
     // Wholesale replacement: an entry deleted on disk never lingers in memory.
     await writeCredentials(path, 'version: 1\nrefs:\n  DSH_CRED_TEST: live\n')
+    // The kept entry is checked too: a reload that reads the file while the rewrite has it truncated
+    // publishes an empty store, which has no OTHER entry either.
     await vi.waitFor(async () => {
       expect(await ctx.credentials.resolve(OTHER)).toBeUndefined()
+      expect(await ctx.credentials.resolve(KEY)).toEqual({ value: 'live', source: 'file' })
     })
 
     const before = seen.length

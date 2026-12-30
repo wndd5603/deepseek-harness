@@ -18,6 +18,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type {
   SubprocessHandle,
@@ -121,10 +122,11 @@ interface RealRuntime {
 async function realRuntime(): Promise<RealRuntime> {
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
   await mountWorkingDirectoryFixture(ctx)
-  await ctx.plugin(SubagentRuntime)
-  await ctx.plugin(LocalSubprocessRuntime)
+  await ctx.use(SubagentRuntime)
+  await ctx.use(LocalSubprocessRuntime)
   const handles: SubprocessHandle[] = []
   const spawnSpecs: SubprocessSpawnSpec[] = []
   const spawn = ctx.subprocess.spawn.bind(ctx.subprocess)
@@ -146,7 +148,7 @@ async function realHarness(
 }> {
   const instance = await realInstanceFixture(script)
   const { ctx, handles, spawnSpecs } = await realRuntime()
-  await ctx.plugin(codex, {
+  await ctx.use(codex, {
     env: instance.env,
     ...permissionMode === undefined ? {} : { permissionMode },
     disposeGraceMs: 2_000,
@@ -298,14 +300,14 @@ describe('real @openai/codex 0.153.4 product', () => {
       text: 'NAMED_CODEX_BYPASS_RESULT',
     }])
     const { ctx, handles, spawnSpecs } = await realRuntime()
-    const safeFiber = await ctx.plugin(codex, {
+    const safeFiber = await ctx.use(codex, {
       providerName: 'codex-safe',
       model: 'codex-safe-model',
       env: safeInstance.env,
       permissionMode: 'never',
       disposeGraceMs: 2_000,
     })
-    const bypassFiber = await ctx.plugin(codex, {
+    const bypassFiber = await ctx.use(codex, {
       providerName: 'codex-bypass',
       model: 'codex-bypass-model',
       env: bypassInstance.env,
@@ -336,7 +338,7 @@ describe('real @openai/codex 0.153.4 product', () => {
     ])
     await safeInstance.fixture.requestStarted
     await safeFiber.dispose()
-    expect(ctx.subagents.list()).toEqual(['codex-bypass'])
+    expect(ctx.subagents.getProvider('codex-bypass')).toBeDefined()
     await expect(startExternalActivation(ctx, 'codex-safe', {
       prompt: [{ type: 'text', text: 'This start must fail.' }],
       parent: safeParent,
@@ -365,7 +367,7 @@ describe('real @openai/codex 0.153.4 product', () => {
     ].sort())
     await expectQuiescent(handles)
     await bypassFiber.dispose()
-    expect(ctx.subagents.list()).toEqual([])
+    expect(ctx.subagents.getProvider('codex-bypass')).toBeUndefined()
   }, 60_000)
 
   it('overrides on-request with never and reports a denied command safely', async () => {

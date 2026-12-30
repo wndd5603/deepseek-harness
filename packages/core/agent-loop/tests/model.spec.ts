@@ -3,21 +3,25 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { AgentModel, modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 async function dependencies() {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(AgentRegistry)
+  await ctx.use(LlmRuntime)
+  await ctx.use(SessionStore)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(AgentRegistry)
   return ctx
 }
 
@@ -38,43 +42,43 @@ describe('Agent model ownership', () => {
       }
       return register(definition)
     })
-    const loading = ctx.plugin(AgentLoop, { agents: [] })
+    const loading = ctx.use(AgentLoop, {})
     await entered.promise
-    await expect(ctx.agents.create({ sessionId: SessionId('too-early') })).rejects.toThrow('no agent factory registered')
+    await expect(ctx.agents.create({ sessionId: brandString<SessionId>('too-early') })).rejects.toThrow('no agent factory registered')
     ready.resolve(undefined)
     await loading
-    const handle = await ctx.agents.create({ sessionId: SessionId('ready'), agentOptions: INITIAL })
+    const handle = await ctx.agents.create({ sessionId: brandString<SessionId>('ready'), agentOptions: INITIAL })
     expect(handle.agent.model.current()).toEqual(INITIAL)
   })
 
   it('binds each model instance to its Agent and makes it available during setup', async () => {
     const ctx = await dependencies()
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.use(AgentLoop, {})
     const first = await ctx.agents.create({
-      sessionId: SessionId('first'),
+      sessionId: brandString<SessionId>('first'),
       agentOptions: INITIAL,
       setup: (_ctx, agent) => {
         expect(agent.model).toBeInstanceOf(AgentModel)
         agent.model.select(SELECTED)
       },
     })
-    const second = await ctx.agents.create({ sessionId: SessionId('second'), agentOptions: INITIAL })
+    const second = await ctx.agents.create({ sessionId: brandString<SessionId>('second'), agentOptions: INITIAL })
     expect(first.agent.model).not.toBe(second.agent.model)
     expect(first.agent.model.current()).toEqual(SELECTED)
     expect(second.agent.model.current()).toEqual(INITIAL)
     expect(second.agent.session.snapshotEvents()).toEqual([])
-    expect(ctx.sessionProjections.snapshot(first.agent.session).values.modelSelection)
+    expect(ctx.sessionProjections.getProjections(first.agent.session).values.modelSelection)
       .toEqual({ lastUsed: null, next: SELECTED })
   })
 
   it.each(['loop', 'root'] as const)('retains model selection until Agent cleanup finishes on %s disposal', async (owner) => {
     const ctx = await dependencies()
-    const loop = await ctx.plugin(AgentLoop, { agents: [] })
+    const loop = await ctx.use(AgentLoop, {})
     const entered = Promise.withResolvers<undefined>()
     const release = Promise.withResolvers<undefined>()
     onTestFinished(() => { release.resolve(undefined) })
     const handle = await ctx.agents.create({
-      sessionId: SessionId('cleanup'),
+      sessionId: brandString<SessionId>('cleanup'),
       agentOptions: INITIAL,
       setup: (agentCtx, agent) => {
         agentCtx.effect(() => async () => {
@@ -92,9 +96,9 @@ describe('Agent model ownership', () => {
     await disposal
     expect(handle.agent.session.snapshotEvents().at(-1)).toMatchObject({ type: 'model/selection', data: SELECTED })
     if (owner === 'loop') {
-      expect(ctx.sessionProjections.snapshot(handle.agent.session).values.modelSelection).toBeUndefined()
-      await ctx.plugin(AgentLoop, { agents: [] })
-      expect(ctx.sessionProjections.snapshot(handle.agent.session).values.modelSelection)
+      expect(ctx.sessionProjections.getProjections(handle.agent.session).values.modelSelection).toBeUndefined()
+      await ctx.use(AgentLoop, {})
+      expect(ctx.sessionProjections.getProjections(handle.agent.session).values.modelSelection)
         .toEqual({ lastUsed: null, next: SELECTED })
     }
   })

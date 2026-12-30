@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Automatische Autorisierungsüberprüfung",
-    "description": "Fügen Sie einen Auto review-Berechtigungsmodus hinzu, der das Modell verwendet, um die Autorisierung vor jedem Toolaufruf zu bewerten.",
+    "title": "Automatischer Berechtigungsmodus",
+    "description": "Fügt den Automatikmodus hinzu, der vor der Ausführung mithilfe eines Modells automatisch beurteilt, ob Aktionen des Agenten gefährlich sind.",
     "detail": "docs/DETAIL.md"
   }
 }

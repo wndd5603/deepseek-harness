@@ -6,9 +6,10 @@ import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
 import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
-import { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import * as plugin from '../src/client/index.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 async function fixture() {
   const ctx = new Context()
@@ -21,9 +22,9 @@ async function fixture() {
   sessions.retainFor(ctx, sessionId)
   ctx.provide('sessions', sessions)
   const conversation = new UiConversation(ctx, sessions)
-  await ctx.plugin(SlotRegistry).await()
+  await ctx.use(SlotRegistry).await()
   ctx.provide('locale', new LocaleRuntime(ctx))
-  const fiber = ctx.plugin(plugin)
+  const fiber = ctx.use(plugin)
   await fiber.await()
   const declareSlots = () => ctx.slots.register({
     name: 'root',
@@ -49,20 +50,17 @@ describe('Quote browser plugin', () => {
     expect(conversation.interactions.dispatch(sessionId, gesture)).toBe('quote')
     expect(conversation.interactions.dispatch(sessionId, { ...gesture, trigger: 'contextmenu' })).toBeNull()
     expect(conversation.interactions.dispatch(sessionId, { ...gesture, readText: () => null })).toBeNull()
-    expect(conversation.interactions.dispatch(SessionId('absent'), gesture)).toBeNull()
+    expect(conversation.interactions.dispatch(brandString<SessionId>('absent'), gesture)).toBeNull()
     expect(gesture.preventDefault).not.toHaveBeenCalled()
 
     await sessions.updateSessionSnapshot(sessionId, (draft) => { draft.removed = true })
     expect(conversation.interactions.dispatch(sessionId, gesture)).toBeNull()
     await sessions.updateSessionSnapshot(sessionId, (draft) => { draft.removed = false })
     const child: NonNullable<SessionSnapshot['subagent']> = {
-      address: { parentSessionId: SessionId('parent'), childSessionId: sessionId, mode: 'continuable' },
-      parentAvailable: true,
+      address: { parentSessionId: brandString<SessionId>('parent'), childSessionId: sessionId, mode: 'continuable' },
     }
     await sessions.updateSessionSnapshot(sessionId, (draft) => { draft.subagent = child })
     expect(conversation.interactions.dispatch(sessionId, gesture)).toBe('quote')
-    await sessions.updateSessionSnapshot(sessionId, (draft) => { draft.subagent = { ...child, parentAvailable: false } })
-    expect(conversation.interactions.dispatch(sessionId, gesture)).toBeNull()
     await sessions.updateSessionSnapshot(sessionId, (draft) => {
       draft.subagent = { ...child, address: { ...child.address, mode: 'one-shot' } }
     })
@@ -75,6 +73,9 @@ describe('Quote browser plugin', () => {
     expect(evaluate({ text: '> excerpt', facts: {} })[0]?.id).toBe('quote')
     const firstDeclaration = declareSlots()
     expect(ctx.slots.entries('conversation.chat.text-interaction').map(entry => entry.options.key)).toEqual(['quote'])
+    expect(ctx.slots.entries('conversation.chat.text-interaction')[0]?.children).toEqual({
+      'conversation.chat.selection-actions': { kind: 'list', scope: 'session' },
+    })
     expect(ctx.slots.entries('conversation.user.text.node').map(entry => entry.options.key)).toEqual(['quote'])
     firstDeclaration()
     const replacement = declareSlots()
@@ -87,7 +88,7 @@ describe('Quote browser plugin', () => {
     expect(ctx.slots.entries('conversation.chat.text-interaction')).toEqual([])
     expect(ctx.slots.entries('conversation.user.text.node')).toEqual([])
 
-    await ctx.plugin(plugin).await()
+    await ctx.use(plugin).await()
     expect(conversation.interactions.dispatch(sessionId, selection())).toBe('quote')
     expect(evaluate({ text: '> excerpt', facts: {} })[0]?.id).toBe('quote')
     expect(ctx.slots.entries('conversation.chat.text-interaction')).toHaveLength(1)

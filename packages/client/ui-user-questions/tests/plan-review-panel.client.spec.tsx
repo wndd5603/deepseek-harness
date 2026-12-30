@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
-import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
+import { chatSnapshot, contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
+import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { EMPTY_INBOX_DISPLAY } from '@deepseek-ai/dsh-api-session-controller/client'
 import { allowAllAccess } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import {
   createWaterfallRequest, PendingQuestion, planReviewOf, type QuestionComposerProps, type QuestionWait,
 } from '../src/client/contract/slots.ts'
@@ -28,21 +30,20 @@ const seatOver = (dict: Record<string, string>, common: Record<string, string>):
 
 type SessionState = Parameters<Parameters<QuestionComposerProps['useSession']>[0]>[0]
 type ConversationState = Parameters<Parameters<QuestionComposerProps['useConversation']>[0]>[0]
-type ChatState = Parameters<Parameters<QuestionComposerProps['useChat']>[0]>[0]
 type TrajectoryState = Parameters<Parameters<QuestionComposerProps['useTrajectory']>[0]>[0]
 type InputState = Parameters<Parameters<QuestionComposerProps['useInput']>[0]>[0]
 type AttentionState = Parameters<Parameters<QuestionComposerProps['useSessionStatus']>[0]>[0]
 
 const sessionState: SessionState = {
   sessionId: SID,
-  pendingSubmissions: [],
+  inbox: EMPTY_INBOX_DISPLAY,
   running: false,
   subagent: null,
   removed: false,
   openState: 'open',
   openError: null,
   hasMore: false,
-  loadingOlder: false,
+  loadingOlder: false, historyLoadStatus: 'idle', historyWasPartial: false,
   promptError: null,
   blank: false,
   lastAgentError: null,
@@ -68,29 +69,7 @@ const conversationState: ConversationState = {
   views: { get: () => undefined, grouped: () => undefined },
   activeTargets: new Set(),
 }
-const emptyKeys: readonly string[] = []
-const emptyNodeSource = { getSnapshot: () => undefined, subscribe: () => () => {} }
-const chatState: ChatState = {
-  order: emptyKeys,
-  nodes: {
-    get: () => undefined,
-    source: () => emptyNodeSource,
-    bottomSource: () => ({ getSnapshot: () => false, subscribe: () => () => {} }),
-    turnDataSource: () => { throw new Error('unused') },
-    processSource: () => emptyNodeSource,
-    values: () => [],
-  },
-  locations: { getTurn: () => emptyKeys, getStep: () => emptyKeys },
-  navigation: { items: () => [] },
-  timeline: { turnOrder: [], turns: new Map() },
-  legacy: {
-    nodes: [],
-    turnTimings: new Map(),
-    turnEnds: new Map(),
-    partial: null,
-    runningCalls: [],
-  },
-}
+const chatState = chatSnapshot()
 const trajectoryState: TrajectoryState = {
   eventNodes: [],
   eventLocations: new Map(),
@@ -125,6 +104,8 @@ const kit: Omit<QuestionComposerProps, 'matched'> = {
   useSessionRetainInfo: () => undefined,
   useWorkspaces: selector => selector(workspaceState),
   ...allowAllAccess,
+  useContextMenu: contextMenuHook(),
+  ...responsiveHooks(), ...themeHooks(),
   useConversation: selector => selector(conversationState),
   useChat: selector => selector(chatState),
   useTrajectory: selector => selector(trajectoryState),
@@ -143,6 +124,7 @@ const kit: Omit<QuestionComposerProps, 'matched'> = {
   },
   useStore: selector => selector(questionDraftStore.getSnapshot()),
   actions: questionDraftStore.actions,
+  appendToDraft: () => { throw new Error('plan review keeps no typed answers') },
   t: seatOver(zh, commonZh),
 }
 

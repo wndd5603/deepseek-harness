@@ -4,10 +4,11 @@
 - navigation "Global panels":
   - button "Plugins"
   - button "Automation tasks"
+  - button "Unpin Automation tasks from sidebar"
   - button "More"
 - text: Workspaces
 - button "Search sessions"
-- textbox "Search session names"
+- textbox "Search sessions"
 - button "View options"
 - button "Add workspace"
 - tree "Sessions":
@@ -18,7 +19,7 @@
   - button "Open right sidebar"
 - text: Into the Unknown Preview
 - button "Choose workspace": workspace
-- button "Standard mode"
+- button "Legacy mode"
 - textbox "Describe what you want to build, / commands, @ files or sessions"
 - button "Add files or run commands"
 - 'button "Access mode, current: Workspace Write"': Workspace Write

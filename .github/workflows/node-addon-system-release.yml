@@ -25,6 +25,12 @@ defaults:
   run:
     working-directory: native/system
 
+env:
+  # Resolved against RUNNER_TEMP by scripts/ci-results/results.mjs.
+  DSH_CI_RESULTS_DIR: ci-results
+  # Legacy TypeScript 6 compiler switch (docs/development.md#typescript-project-layout).
+  DSH_LEGACY_TYPESCRIPT_COMPILER: ${{ vars.DSH_LEGACY_TYPESCRIPT_COMPILER }}
+
 jobs:
   matrix:
     name: Matrix
@@ -53,7 +59,7 @@ jobs:
 
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 24
+          node-version: '^24.22.3'
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
@@ -87,6 +93,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload CI results
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/ci-results
+        with:
+          job-index: ${{ strategy.job-index || 0 }}
+
   pack:
     name: Pack npm tarballs
     needs: build-prebuilds
@@ -100,7 +113,7 @@ jobs:
 
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 24
+          node-version: '^24.22.3'
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
@@ -163,7 +176,7 @@ jobs:
 
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 24
+          node-version: '^24.22.3'
           registry-url: https://registry.npmjs.org
 
       - name: Download npm tarballs

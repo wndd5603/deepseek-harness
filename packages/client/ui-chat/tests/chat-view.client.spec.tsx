@@ -1,32 +1,40 @@
 // @vitest-environment jsdom
+import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
 
+import { ChatViewport } from '../src/client/chat/use-chat-viewport.ts'
 import type { ProcessGroupData } from '../src/client/contract/process-groups.ts'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
-import { MessageId } from '@deepseek-ai/dsh-llm/brand'
-import type { GlobalStandardProps, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { MessageId } from '@deepseek-ai/dsh-llm/types'
+import type { GlobalStandardProps, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { useEffect, useMemo } from 'react'
+import { StrictMode, useEffect, useMemo } from 'react'
+import { useMarkdownDelegate, type MarkdownDelegateFenceInfo, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   AssistantMessageNode, ChatFlowHookContext, ChatFlowOwnerProps, ChatFlowSlotProps,
-  ChatNode, ChatNodeHookContext, ChatNodeOwnerProps, ChatSnapshot,
+  ChatNode, ChatNodeHookContext, ChatNodeOwnerProps, ChatSnapshot, UserActionOwnerProps, UserBeforeOwnerProps,
   ChatViewSlotProps, CommandNode, CompactionSummaryNode, ContextMessageNode, ConversationNode,
-  LegacyConversationSlice, ModelRetryNode, StartedToolCall, SteeringMessageNode,
+  ModelRetryNode, StartedToolCall, SteeringMessageNode,
   ToolCallBlock, ToolResultNode, TurnErrorNode, TurnMaxTokensNode,
   TranscriptViewMode, UserContentInput, UserMessageNode,
 } from '@deepseek-ai/dsh-client-ui-chat/client'
-import type {
-  SessionListState, SessionSnapshot,
+import {
+  EMPTY_INBOX_DISPLAY,
+  type InboxDisplay,
+  type PendingSubmission,
+  type SessionListState,
+  type SessionSnapshot,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
-  ConversationGroupedView,
+  ConversationFocus, ConversationGroupedView,
   ConversationSnapshot, ConversationViewSnapshotStore, GroupKey, GroupSnapshot,
   MessageImagesOwnerProps, NodeKey, TurnLocation,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
-import type { KeyedSnapshotSelectorHook, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
+import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
+import type { KeyedSnapshotSelectorHook, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { allowAllAccess, bindSnapshotSelector, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { ConnectionState } from '@deepseek-ai/dsh-client-connection/client'
@@ -43,7 +51,7 @@ import { en, zh, pt } from '../src/client/locale.ts'
 import { AssistantNodeView } from '../src/client/chat/AssistantNodeView.tsx'
 import { CommandNodeView, ManualCompactionNodeView } from '../src/client/chat/CommandNodeView.tsx'
 import {
-  CompactionNodeView, ContextMessageNodeView, RetryNodeView, TurnErrorNodeView,
+  CompactionNodeView, ContextMessageNodeView, InheritedHistoryNodeView, RetryNodeView, TurnErrorNodeView,
   TurnMaxTokensNodeView, UnknownNodeView, UserMessageNodeView,
 } from '../src/client/chat/MessageItem.tsx'
 import { TurnTailNodeView } from '../src/client/chat/TurnTailNodeView.tsx'
@@ -53,7 +61,7 @@ import { formatRunDuration as durationParts } from '../src/client/chat/message-c
 import { ChatSnapshotBuilder } from '../src/client/conversation-nodes/chat-snapshot-builder.ts'
 import { ProcessState } from '../src/client/conversation-nodes/process-groups.ts'
 import type { TurnProcessSpec } from '../src/client/contract/turn-process.ts'
-import { chatSnapshotFixture } from './chat-snapshot-fixture.client.ts'
+import { chatSnapshotFixture, type ChatFixtureInput } from './chat-snapshot-fixture.client.ts'
 import { installTurnNavigatorObserver } from './turn-navigator-fixture.ts'
 import { renderReasoningSlot } from './reasoning-component-fixture.tsx'
 import { createUserContentFixture } from './user-content-component-fixture.tsx'
@@ -91,20 +99,32 @@ beforeEach(() => {
 const SID = 's1' as SessionId
 type RoutedChatNodeOwner = Parameters<NodeRenderer>[1]
 
-interface TestSessionSnapshot extends SessionSnapshot {
-  readonly testInbox?: InboxState
+function testInboxView(partial: Partial<InboxDisplay> = {}): InboxDisplay {
+  const queue = partial.queue ?? []
+  const admitting = partial.admitting ?? []
+  const steering = partial.steering ?? []
+  return {
+    queue,
+    admitting,
+    steering,
+    latestLocalChat: partial.latestLocalChat ?? null,
+    steeringId: partial.steeringId ?? null,
+    hasUnsettled: partial.hasUnsettled ?? (queue.length > 0 || admitting.length > 0 || steering.length > 0),
+  }
 }
 
-function sessionSnapshot(overrides: Partial<TestSessionSnapshot> = {}): TestSessionSnapshot {
+function sessionSnapshot(overrides: Partial<SessionSnapshot> = {}): SessionSnapshot {
   return {
     sessionId: SID,
-    pendingSubmissions: [],
+    inbox: EMPTY_INBOX_DISPLAY,
     running: false,
     removed: false,
     openState: 'open',
     openError: null,
     hasMore: false,
     loadingOlder: false,
+    historyLoadStatus: 'idle',
+    historyWasPartial: overrides.hasMore ?? false,
     promptError: null,
     blank: false,
     subagent: null,
@@ -116,11 +136,11 @@ function sessionSnapshot(overrides: Partial<TestSessionSnapshot> = {}): TestSess
 }
 
 /** Scripted Session source: set() swaps the top-level object like the real Controller binding. */
-function makeSessionSource(init: Partial<TestSessionSnapshot> = {}) {
+function makeSessionSource(init: Partial<SessionSnapshot> = {}) {
   let snap = sessionSnapshot(init)
   const subs = new Set<() => void>()
   return {
-    set: (next: Partial<TestSessionSnapshot>) => {
+    set: (next: Partial<SessionSnapshot>) => {
       snap = { ...snap, ...next }
       for (const fn of [...subs]) fn()
     },
@@ -134,18 +154,18 @@ function makeSessionSource(init: Partial<TestSessionSnapshot> = {}) {
   }
 }
 
-type ChatSlice = Partial<LegacyConversationSlice> & {
-  readonly turnUsages?: NonNullable<Parameters<typeof chatSnapshotFixture>[0]>['turnUsages']
-}
-type HarnessUpdate = ChatSlice & Partial<TestSessionSnapshot> & { readonly chat?: ChatSnapshot }
+type ChatSlice = Omit<ChatFixtureInput, 'turnEndReasons'>
+type HarnessUpdate = ChatSlice & Partial<SessionSnapshot> & { readonly chat?: ChatSnapshot }
 
 /** Scripted Chat target source, independent from Session lifecycle state. */
 function makeChatSource(init: ChatSlice = {}, snapshot?: ChatSnapshot) {
-  let snap = snapshot ?? chatSnapshotFixture(init)
+  let input = init
+  let snap = snapshot ?? chatSnapshotFixture(input)
   const subs = new Set<() => void>()
   return {
     set: (next: ChatSlice) => {
-      snap = chatSnapshotFixture({ ...snap.legacy, ...next }, snap)
+      input = { ...input, ...next }
+      snap = chatSnapshotFixture(input, snap)
       for (const fn of [...subs]) fn()
     },
     replace: (next: ChatSnapshot) => {
@@ -171,7 +191,7 @@ const user = (seq: number, text: string): UserMessageNode => ({
 })
 const userInTurn = (seq: number, text: string, turn: number): ConversationNode => ({
   ...user(seq, text),
-  // The production Location index owns this association. The legacy fixture
+  // The production Location index owns this association. The component fixture
   // accepts the extra coordinate so component tests can build the same view.
   turn,
 } as unknown as ConversationNode)
@@ -222,18 +242,16 @@ const command = (over: Partial<CommandNode> = {}): CommandNode => ({
   ...over,
 })
 const compaction = (over: Partial<CompactionSummaryNode> = {}): CompactionSummaryNode => ({
-  kind: 'compaction', seq: 8, time: 8_000,
-  summary: '## 压缩摘要\n\n保留的事实。',
-  summaryEventSeq: 7,
+  kind: 'compaction', seq: 8, summaryEventSeq: 7, time: 8_000,
   shadowedItemCount: 16,
   shadowedTokenCount: 11_309,
   ...over,
 })
 
-/** Empty sessions-list hook for the global standard-kit seat. */
-function emptySessions() {
+/** Sessions-list hook for the global standard-kit seat: empty, or the rows a test lists. */
+function listedSessions(byId: SessionListState['byId'] = {}) {
   const store = createSnapshotStore<SessionListState>(
-    { ids: [], byId: {}, phase: 'ready', projectionsBySession: {} })
+    { ids: Object.keys(byId) as SessionId[], byId, phase: 'ready', projectionsBySession: {} })
   return bindSnapshotSelector(store)
 }
 
@@ -264,7 +282,10 @@ declare const flowDispatch: PropsRenderSlots<'conversation.chat.flow'>['renderSl
 type NodeRenderer = typeof nodeDispatch<'conversation.chat.node'>
 type FlowRenderer = typeof flowDispatch<'conversation.chat.flow'>
 type ImageRenderer = (owner: MessageImagesOwnerProps) => React.ReactNode
-type HarnessStandardProps = ChatViewSlotProps & PropsRenderFactories
+declare const userChainDispatch: PropsRenderSlots<'conversation.chat.user.before'>['renderSlotChain']
+type UserChainRenderer = typeof userChainDispatch<'conversation.chat.user.before'>
+type UserChainState = { readonly renderer: UserChainRenderer | undefined }
+type HarnessStandardProps = ChatViewSlotProps & PropsRenderFactories & Pick<React.ComponentProps<typeof AssistantNodeView>, 'fileMentions'>
 
 function isImageOwner(owner: object): owner is MessageImagesOwnerProps {
   return 'images' in owner && Array.isArray(owner.images)
@@ -293,17 +314,33 @@ function HarnessChatFlow({ standard, owner, hookContext, renderSlot, useConnecti
     useGroupHeaderAction: CHAT_FLOW_INJECT.hooks.groupHeaderAction(standard, hookContext),
   }), [standard, hookContext])
   const { renderSlot: _rootRenderSlot, __renders: _rootRenders, ...shared } = standard
-  return <ChatFlow {...shared} {...owner} {...hooks} renderSlot={renderSlot} useConnectionState={useConnectionState} />
+  return <ChatFlow {...shared} {...owner} {...hooks} renderSlot={renderSlot}
+    useConnectionState={useConnectionState} />
 }
 
-function HarnessChatNode({ standard, owner, hookContext, usePerformanceUsage, toolOwners, fallback, renderAssistantSlot }: {
+function HarnessUserOrigin({ useRenderer, owner, options }: {
+  readonly useRenderer: SnapshotSelectorHook<UserChainState>
+  readonly owner: UserBeforeOwnerProps
+  readonly options: Parameters<UserChainRenderer>[2]
+}) {
+  const renderer = useRenderer(value => value.renderer)
+  return renderer?.('conversation.chat.user.before', owner, options) ?? options?.fallback ?? null
+}
+
+function HarnessChatNode({
+  standard, owner, hookContext, compaction, usePerformanceUsage, toolOwners, fallback, renderAssistantSlot, renderUserChain,
+  renderUserActions,
+}: {
   readonly standard: HarnessStandardProps
   readonly owner: RoutedChatNodeOwner
   readonly hookContext: ChatNodeHookContext
   readonly usePerformanceUsage: React.ComponentProps<typeof TurnTailNodeView>['usePerformanceUsage']
+  readonly compaction: Pick<React.ComponentProps<typeof CompactionNodeView>, 'openCompaction' | 'useCompactionPreview'>
   readonly toolOwners: ToolOwner[]
   readonly fallback: React.ReactNode
   readonly renderAssistantSlot: React.ComponentProps<typeof AssistantNodeView>['renderSlot']
+  readonly renderUserChain: PropsRenderSlots<'conversation.chat.user.before'>['renderSlotChain']
+  readonly renderUserActions: PropsRenderSlots<'conversation.chat.user-actions'>['renderSlot']
 }) {
   const hooks = useMemo(() => ({
     useTurnData: CHAT_NODE_INJECT.hooks.turnData(standard, hookContext),
@@ -314,9 +351,9 @@ function HarnessChatNode({ standard, owner, hookContext, usePerformanceUsage, to
   const nodeProps = { ...shared, ...owner, ...hooks }
   switch (owner.node.kind) {
     case 'user':
-      return <UserMessageNodeView {...nodeProps} node={owner.node} />
+      return <UserMessageNodeView {...nodeProps} node={owner.node} renderSlotChain={renderUserChain} renderSlot={renderUserActions} />
     case 'steering':
-      return <UserMessageNodeView {...nodeProps} node={owner.node} />
+      return <UserMessageNodeView {...nodeProps} node={owner.node} renderSlotChain={() => null} renderSlot={() => null} />
     case 'context':
       return <ContextMessageNodeView {...nodeProps} node={owner.node} />
     case 'assistant-step':
@@ -324,15 +361,17 @@ function HarnessChatNode({ standard, owner, hookContext, usePerformanceUsage, to
     case 'command':
       return <CommandNodeView {...nodeProps} node={owner.node} renderSlot={renderCommandSlot} />
     case 'manual-compaction':
-      return <ManualCompactionNodeView {...nodeProps} node={owner.node} />
+      return <ManualCompactionNodeView {...nodeProps} {...compaction} node={owner.node} />
     case 'compaction':
-      return <CompactionNodeView {...nodeProps} node={owner.node} />
+      return <CompactionNodeView {...nodeProps} {...compaction} node={owner.node} />
     case 'model-retry':
       return <RetryNodeView {...nodeProps} node={owner.node} />
     case 'turn-error':
       return <TurnErrorNodeView {...nodeProps} node={owner.node} />
     case 'turn-max-tokens':
       return <TurnMaxTokensNodeView {...nodeProps} node={owner.node} />
+    case 'inherited-history':
+      return <InheritedHistoryNodeView {...nodeProps} node={owner.node} />
     case 'turn-process':
       return <TurnProcessNodeView {...nodeProps} node={owner.node} />
     case 'system-prompt':
@@ -364,8 +403,9 @@ function HarnessChatNode({ standard, owner, hookContext, usePerformanceUsage, to
 
 function makeHarness(
   init: HarnessUpdate = {},
-  sessionOverrides: Partial<TestSessionSnapshot> = {},
+  sessionOverrides: Partial<SessionSnapshot> = {},
   chatSnapshot?: ChatSnapshot,
+  listed: SessionListState['byId'] = {},
 ) {
   const {
     chat: initialChat, nodes, partial, runningCalls, turnTimings, turnEnds, turnUsages,
@@ -380,7 +420,6 @@ function makeHarness(
     ...(turnUsages === undefined ? {} : { turnUsages }),
   }
   const session = makeSessionSource({ ...sessionInit, ...sessionOverrides })
-  const useTestSession = bindSnapshotSelector(session.source)
   const chatSource = makeChatSource(chatSlice, initialChat ?? chatSnapshot)
   const useChatNode = bindKeyedSnapshotSelector(
     key => chatSource.source.getSnapshot().nodes.source(key),
@@ -403,11 +442,26 @@ function makeHarness(
   const openFile = vi.fn<(path: string) => Promise<void>>().mockResolvedValue(undefined)
   const openUserFile = vi.fn<(path: string) => void>()
   const renderUserContent = createUserContentFixture({ openFile: openUserFile })
-  const loadOlder = vi.fn()
+  let preparedOlder: (() => void) | null = null
+  const loadOlder = vi.fn(() => {
+    session.set({ loadingOlder: true, historyLoadStatus: 'loading' })
+  })
+  const consumeOlder = vi.fn(() => {
+    if (preparedOlder === null) return false
+    const consume = preparedOlder
+    preparedOlder = null
+    consume()
+    session.set({ loadingOlder: false, historyLoadStatus: 'idle' })
+    return true
+  })
+  const prepareOlder = (consume: () => void) => {
+    preparedOlder = consume
+    session.set({ loadingOlder: false, historyLoadStatus: 'pendingConsumption' })
+  }
   const loadThrough = vi.fn<(seq: number) => Promise<void>>().mockResolvedValue(undefined)
   // Mutable outline holder: tests swap the value and drive a re-render via set().
   let outlineValue: unknown
-  const openView = vi.fn<(view: string, focus: string) => void>()
+  const openView = vi.fn<(view: string, focus: ConversationFocus) => void>()
   // In-memory scroll memory matching the apply.ts per-session map contract.
   let savedScroll: ReturnType<ChatViewSlotProps['chatScroll']['read']> = null
   const chatScroll: ChatViewSlotProps['chatScroll'] = {
@@ -415,15 +469,20 @@ function makeHarness(
     read: () => savedScroll,
   }
   const forkAt = vi.fn()
+  const openCompaction = vi.fn<(seq: number, signal: AbortSignal) => Promise<string | null>>(async () => null)
+  const compactionPreview = createSnapshotStore(true)
+  const compaction = { openCompaction, useCompactionPreview: bindSnapshotSelector(compactionPreview) }
   // Rows and the harness must observe the same chat-store instance.
   const chat = createChatStore().create()
   const transcriptView = createSnapshotStore<TranscriptViewMode>('compact')
   const collapseTiming = createSnapshotStore<CollapseTiming>('completion')
   const foldedReplies = createSnapshotStore<FoldedReplies>('all')
   const performanceUsage = createSnapshotStore<'compact' | 'detailed'>('detailed')
+  const originRenderer = createSnapshotStore<UserChainState>({ renderer: undefined })
   const t = makeTranslate(zh, commonZh)
   const toolOwners: ToolOwner[] = []
   const usePerformanceUsage = bindSnapshotSelector(performanceUsage)
+  const useOriginRenderer = bindSnapshotSelector(originRenderer)
   let nodeSlotOverride: NodeRenderer | undefined
   let imageSlotOverride: ImageRenderer | undefined
   const renderImages = (name: string, owner: object, options?: { fallback?: React.ReactNode }) => {
@@ -436,9 +495,10 @@ function makeHarness(
     name === 'conversation.chat.message.images' ? renderImages(name, owner, options) : renderReasoningSlot(name, owner, options)
   const renderNodeSlot: NodeRenderer = (key, owner, opts) => {
     if (nodeSlotOverride !== undefined) return nodeSlotOverride(key, owner, opts)
-    return <HarnessChatNode standard={props} owner={owner}
+    return <HarnessChatNode compaction={compaction} standard={props} owner={owner}
       hookContext={opts.hookContext} usePerformanceUsage={usePerformanceUsage}
-      toolOwners={toolOwners} fallback={opts.fallback} renderAssistantSlot={renderAssistantSlot} />
+      toolOwners={toolOwners} fallback={opts.fallback} renderAssistantSlot={renderAssistantSlot}
+      renderUserChain={renderUserChain} renderUserActions={renderUserActions} />
   }
   const renderFlowSlot: ChatFlowSlotProps['renderSlot'] = (key: string, owner: object, opts?: {
     fallback?: React.ReactNode
@@ -449,13 +509,39 @@ function makeHarness(
     }
     throw new Error(`Undeclared flow child: ${key}`)
   }
+  /** Owner props the user-actions slot received, in render order. */
+  const userActionOwners: UserActionOwnerProps[] = []
+  // The stub names the one owner type the view supplies; the generic seat type accepts it.
+  const renderUserActions = ((key: string, owner: UserActionOwnerProps) => {
+    if (key !== 'conversation.chat.user-actions') throw new Error(`Undeclared user action slot: ${key}`)
+    userActionOwners.push({ messageId: owner.messageId })
+    return <span data-user-action-probe={owner.messageId} />
+  }) as PropsRenderSlots<'conversation.chat.user-actions'>['renderSlot']
+  const renderUserChain: PropsRenderSlots<'conversation.chat.user.before'>['renderSlotChain'] = (key, owner, opts) => {
+    if (key !== 'conversation.chat.user.before') throw new Error(`Undeclared user chain: ${key}`)
+    return <HarnessUserOrigin useRenderer={useOriginRenderer} owner={owner as UserBeforeOwnerProps} options={opts} />
+  }
   const renderFactorySlot: PropsRenderFactories['renderFactorySlot'] = (name, owner) => {
     if (name !== 'conversation.chat.user.content') throw new Error(`Unexpected Chat Factory: ${name}`)
     return renderUserContent(owner as UserContentInput, renderImages, props.t)
   }
-  const renderSlot = (key: string, owner: ChatFlowOwnerProps, opts: Parameters<FlowRenderer>[2]) => {
+  const fenceCalls: { owner: MarkdownDelegateFenceInfo; entryKey: string | undefined }[] = []
+  const asideRenders = { count: 0 }
+  const renderSlot = (
+    key: string,
+    owner: ChatFlowOwnerProps | MarkdownDelegateFenceInfo,
+    opts: Parameters<FlowRenderer>[2] & { entryKey?: string; children?: React.ReactNode },
+  ) => {
     if (key === 'conversation.chat.text-interaction') return null
-    if (key !== 'conversation.chat.flow') throw new Error(`Undeclared ChatView child: ${key}`)
+    if (key === 'conversation.chat.aside') {
+      asideRenders.count += 1
+      return <span data-chat-aside-probe="" />
+    }
+    if (key === 'conversation.chat.markdown.fence' && 'lang' in owner) {
+      fenceCalls.push({ owner, entryKey: opts.entryKey })
+      return opts.children ?? null
+    }
+    if (key !== 'conversation.chat.flow' || 'lang' in owner) throw new Error(`Undeclared ChatView child: ${key}`)
     if ('renderSlot' in owner || 'useStore' in owner || 'actions' in owner) {
       throw new Error('Flow owner data must not replace its rendering or store authority')
     }
@@ -469,6 +555,7 @@ function makeHarness(
   const SessionProviderStub: ChatViewSlotProps['SessionProvider'] = ({ children }) => <>{children}</>
   const props: HarnessStandardProps = {
     fileDrag,
+    resolveFilePath: vi.fn((path: string) => path),
     renderFactorySlot,
     usePanelInfo: selector => selector({ activePanelId: null }),
     sessionId: SID,
@@ -480,18 +567,17 @@ function makeHarness(
     useChatGroup,
     useConversation: bindSnapshotSelector(conversation),
     useTrajectory: (() => { throw new Error('unused') }),
-    useSessions: emptySessions(),
+    useSessions: listedSessions(listed),
     useSessionRetainInfo: () => undefined,
+    useContextMenu: contextMenuHook(),
+    ...responsiveHooks(), ...themeHooks(),
     useResource,
     useSessionStatus: bindSnapshotSelector(
       createSnapshotStore<SessionStatusSnapshot>(new Map()),
     ),
     useWorkspaces: emptyWorkspaces(),
     ...allowAllAccess,
-    useProjection: (key: string) => {
-      const inbox = useTestSession(snapshot => snapshot.testInbox)
-      return key === 'inbox' ? inbox : outlineValue
-    },
+    useProjection: (key: string) => key === 'workingDirectory' ? undefined : outlineValue,
     useInput: (() => { throw new Error('unused') }),
     inputActions: {
       insertQuote: () => false,
@@ -512,13 +598,15 @@ function makeHarness(
     // The fixture implements the concrete flow dispatch behind the generic slot signature.
     renderSlot: renderSlot as ChatViewSlotProps['renderSlot'],
     SessionProvider: SessionProviderStub,
-    inspectCall: (callId: string) => { openView('trajectory', callId) },
+    inspectCall: (callId: string) => { openView('trajectory', { kind: 'tool-call', callId }) },
+    inspectRequest: (turn: number, step: number) => { openView('trajectory', { kind: 'request', turn, step }) },
     viewRequest: null,
     openView,
     completeViewRequest: () => {},
     openFile,
     openExternalLink: vi.fn(),
     loadOlder,
+    consumeOlder,
     loadThrough,
     loadImage: vi.fn(() => Promise.reject(new Error('not used'))),
     chatScroll,
@@ -548,19 +636,24 @@ function makeHarness(
   return {
     set, setSession: session.set, setChat: chatSource.set, ChatView, props,
     setConnection: (state: ConnectionState) => { connection.set(state) },
-    openFile, openUserFile, loadOlder, loadThrough, openView,
+    openFile, openUserFile, loadOlder, consumeOlder, prepareOlder, loadThrough, openView,
     setOutline: (value: unknown) => { outlineValue = value },
-    chatScroll, forkAt, toolOwners,
+    chatScroll, forkAt, openCompaction, toolOwners, fenceCalls, asideRenders, userActionOwners,
+    setCompactionPreview: (available: boolean) => { compactionPreview.set(available) },
     setPerformanceUsage: (mode: 'compact' | 'detailed') => { performanceUsage.set(mode) },
     setGrouped: (value: ConversationGroupedView<ProcessGroupData> | undefined) => {
       grouped = value
       conversation.set({ ...conversation.getSnapshot() })
+    },
+    setInheritedHistoryFolded: (folded: boolean) => {
+      conversation.set({ ...conversation.getSnapshot(), inheritedHistoryFolded: folded })
     },
     setTranscriptView: (mode: TranscriptViewMode) => { transcriptView.set(mode) },
     setCollapseTiming: (timing: CollapseTiming) => { collapseTiming.set(timing) },
     setFoldedReplies: (replies: FoldedReplies) => { foldedReplies.set(replies) },
     setNodeRenderer: (renderer: NodeRenderer) => { nodeSlotOverride = renderer },
     setImageRenderer: (renderer: ImageRenderer) => { imageSlotOverride = renderer },
+    setOriginRenderer: (renderer: UserChainRenderer | undefined) => { originRenderer.set({ renderer }) },
   }
 }
 
@@ -573,11 +666,14 @@ function makeCompletionHarness(mode: TranscriptViewMode, timing: CollapseTiming 
   const builder = new ChatSnapshotBuilder()
   const groups = new ConversationGroupStore<ProcessGroupData>()
   const state = new ProcessState()
+  const nextUser: UserMessageNode & { turn: number } = {
+    ...user(9, 'next question'), turn: 3, source: { kind: 'user', rpcId: 'next-question' },
+  }
   const project = (closed: boolean, nextTurn = false) => installGroupedSnapshot(builder, state, groups, chatSnapshotFixture({
     nodes: [
       ...nodes,
       ...closed ? [assistant(7, 'current answer', 2, 2)] : [],
-      ...nextTurn ? [userInTurn(9, 'next question', 3), reasoningAssistant(10, 'next analysis', 3, 1)] : [],
+      ...nextTurn ? [nextUser, reasoningAssistant(10, 'next analysis', 3, 1)] : [],
     ],
     turnTimings: new Map([[1, { startTime: 0 }], [2, { startTime: 5_000 }], ...nextTurn ? [[3, { startTime: 9_000 }] as const] : []]),
     turnEnds: new Map(closed ? [[1, 4], [2, 8]] : [[1, 4]]),
@@ -589,11 +685,12 @@ function makeCompletionHarness(mode: TranscriptViewMode, timing: CollapseTiming 
   return {
     ...h,
     complete: () => { h.set({ chat: project(true), running: false }) },
-    startNext: () => { h.set({ chat: project(true, true), running: true, pendingSubmissions: [] }) },
-    sendNext: () => { h.setSession({ pendingSubmissions: [{
-      requestId: 'next-question' as SessionSnapshot['pendingSubmissions'][number]['requestId'],
-      placement: 'transcript', time: 9_000, text: 'next question', attachments: [],
-    }] }) },
+    startNext: () => { h.set({ chat: project(true, true), running: true, inbox: EMPTY_INBOX_DISPLAY }) },
+    sendNext: () => { h.setSession({ inbox: testInboxView({ admitting: [{
+      id: 'next-question' as never, role: 'user',
+      source: { kind: 'user', rpcId: 'next-question' as PendingSubmission['requestId'] },
+      content: [{ type: 'text', text: 'next question' }],
+    }] }) }) },
   }
 }
 
@@ -604,6 +701,11 @@ function readerScroll(element: HTMLElement, top: number): void {
   element.scrollTop = top
   fireEvent.scroll(element)
   fireEvent(element, new Event('scrollend'))
+}
+
+/** Let the public history scheduler run one frame, including React's commit of its updates. */
+async function historyFrame(): Promise<void> {
+  await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => { resolve() })) })
 }
 
 function turnProcessControl(container: HTMLElement): HTMLButtonElement | null {
@@ -682,6 +784,41 @@ function formatRunDuration(ms: number, t: Parameters<typeof durationParts>[1]): 
 
 describe('Chat node rendering', () => {
 
+  it('adapts Markdown targets with the original Session and resolves file paths when each gesture begins', () => {
+    const h = makeHarness()
+    const opened = vi.fn()
+    let directory = '/workspace'
+    h.props.useContextMenu = contextMenuHook(opened)
+    h.props.resolveFilePath = path => `${directory}/${path}`
+    const targets: MarkdownMenuTarget[] = [
+      { kind: 'file', path: 'src/a.ts', line: 24 },
+      { kind: 'file', path: 'src/b.ts' },
+      { kind: 'url', url: 'https://example.com/page' },
+      { kind: 'image', url: 'blob:remote' },
+      { kind: 'image', url: 'blob:local', path: 'image.svg', name: 'Image', mediaType: 'image/svg+xml' },
+    ]
+    function References() {
+      const { getTriggerProps } = useMarkdownDelegate()
+      return <>{targets.map((target, index) => <button key={index} {...getTriggerProps!(target)}>{index}</button>)}</>
+    }
+    const view = render(<ChatView {...h.props} renderSlot={(key: string) => key === 'conversation.chat.aside' ? null : <References />} />)
+    directory = '/workspace/moved'
+    for (const [index, target] of targets.entries()) {
+      const button = view.getByRole('button', { name: String(index) })
+      button.getBoundingClientRect = () => new DOMRect(10, 20, 30, 40)
+      fireEvent.contextMenu(button, { clientX: 50, clientY: 60 })
+      const { kind, ...value } = target
+      const expected = { kind, value: {
+        sessionId: SID, ...value, ...'path' in target ? { path: `${directory}/${target.path}` } : {},
+      } }
+      expect(opened).toHaveBeenLastCalledWith(expected, { x: 50, y: 60 })
+      fireEvent.keyDown(button, { key: 'F10', shiftKey: true })
+      expect(opened).toHaveBeenLastCalledWith(expected, { x: 10, y: 60 })
+    }
+    expect(opened).toHaveBeenCalledTimes(10)
+    expect(h.openFile).not.toHaveBeenCalled()
+  })
+
   it('opens Markdown references to unmodified files with line navigation', () => {
     const h = makeHarness({
       nodes: [user(1, 'explain'), assistant(2, '[source](src/index.ts#L24-L30)', 1)],
@@ -705,13 +842,18 @@ describe('Chat node rendering', () => {
       ],
       turnEnds: new Map([[1, 4]]),
     })
-    h.props.fileMentions = owner => ({
+    const opened = vi.fn()
+    let directory = '/workspace'
+    h.props.useContextMenu = contextMenuHook(opened)
+    h.props.resolveFilePath = path => `${directory}/${path}`
+    h.props.fileMentions = (owner, getFileTriggerProps) => ({
       resolve: (value) => {
         if (value !== 'report.html') return undefined
         return {
           open: () => { void h.openFile(`for-seq-${String(owner.seq)}/site/report.html`) },
           label: '打开 site/report.html',
           title: 'site/report.html',
+          contextMenuProps: getFileTriggerProps('site/report.html'),
         }
       },
     })
@@ -722,6 +864,17 @@ describe('Chat node rendering', () => {
     expect(mentions).toHaveLength(1)
     const mention = view.getByRole('button', { name: '打开 site/report.html' })
     expect(mention.getAttribute('title')).toBe('site/report.html')
+    fireEvent.contextMenu(mention, { clientX: 12, clientY: 34 })
+    expect(opened).toHaveBeenLastCalledWith({
+      kind: 'file', value: { sessionId: SID, path: '/workspace/site/report.html' },
+    }, { x: 12, y: 34 })
+    directory = '/workspace/moved'
+    fireEvent.keyDown(mention, { key: 'F10', shiftKey: true })
+    expect(opened).toHaveBeenLastCalledWith({
+      kind: 'file', value: { sessionId: SID, path: '/workspace/moved/site/report.html' },
+    }, { x: 0, y: 0 })
+    expect(opened).toHaveBeenCalledTimes(2)
+    expect(h.openFile).not.toHaveBeenCalled()
     fireEvent.click(mention)
     // The vocabulary was built from the closing message's own owner currency.
     expect(h.openFile).toHaveBeenCalledWith('for-seq-4/site/report.html')
@@ -748,6 +901,26 @@ describe('Chat node rendering', () => {
 })
 
 describe('ChatView', () => {
+  it('renders the aside once in a layer at the top of the Chat frame, which observes no sizes', () => {
+    const observed: Element[] = []
+    vi.stubGlobal('ResizeObserver', class {
+      observe(target: Element): void { observed.push(target) }
+      unobserve(): void {}
+      disconnect(): void {}
+    })
+    const h = makeHarness({}, {}, chatSnapshotFixture({ nodes: [user(1, 'hello')] }))
+    const view = render(<h.ChatView {...h.props} />)
+    const frame = view.container.firstElementChild as HTMLElement
+    const layer = frame.querySelector('[data-chat-aside]') as HTMLElement
+    expect(layer.parentElement).toBe(frame)
+    expect(layer.querySelector('[data-chat-aside-probe]')).not.toBeNull()
+    // The layer's stylesheet publishes the gutter; the layer itself measures nothing.
+    expect(observed).not.toContain(layer)
+    // Transcript updates do not re-render the aside.
+    act(() => { h.setSession({ running: true }) })
+    expect(h.asideRenders.count).toBe(1)
+  })
+
   it('renders only referenced Nodes without deleting unreferenced Node data', () => {
     const snapshot = chatSnapshotFixture({ nodes: [user(1, 'included'), user(2, 'omitted')] })
     const h = makeHarness({}, {}, snapshot)
@@ -928,7 +1101,7 @@ describe('ChatView', () => {
       const control = view.container.querySelector<HTMLButtonElement>('[data-turn-process="2"]')!
       expect(previous.closest('[hidden]')).toBeNull()
       act(() => { h.sendNext() })
-      expect(view.getByText('next question').closest('[data-submission-echo]')).not.toBeNull()
+      expect(view.getByText('next question')).toBeTruthy()
       expect(previous.hasAttribute('hidden')).toBe(mode !== 'verbose')
       if (mode !== 'verbose') expect(control.getAttribute('aria-expanded')).toBe('false')
       act(() => { h.startNext() })
@@ -1214,6 +1387,67 @@ describe('ChatView', () => {
     expect(translate.mock.calls.filter(([key]) => key.startsWith('message.stepProcess.'))).toHaveLength(0)
   })
 
+  it.each([
+    { counts: [], title: '正在分析请求' },
+    { counts: [{ kind: 'context', count: 2 }], title: '正在分析请求' },
+    { counts: [{ kind: 'read', count: 3 }, { kind: 'search', count: 1 }], title: '已读取文件并搜索代码，正在思考下一步' },
+    {
+      counts: [{ kind: 'read', count: 3 }, { kind: 'search', count: 2 }, { kind: 'write', count: 1 }, { kind: 'commands', count: 1 }],
+      title: '已读取文件，已搜索代码，已写入文件等，正在思考下一步',
+    },
+  ] as const)('titles a running group without a live tool from its completed work: $title', ({ counts, title }) => {
+    const snapshot = chatSnapshotFixture({ nodes: [user(1, 'inside')] })
+    const h = makeHarness({}, {}, snapshot)
+    const key = 'thinking-process' as GroupKey
+    const groups = new ConversationGroupStore<ProcessGroupData>()
+    groups.prepareAndInstall({
+      entries: [{ kind: 'group', key }],
+      groups: { kind: 'replace', snapshots: [{
+        key, members: [{ kind: 'node', key: snapshot.order[0] as NodeKey }],
+        data: { turn: 1, closed: false, summary: { counts, running: undefined, runningDetail: 'weighing results' } },
+      }] },
+    }, key => snapshot.nodes.get(key))
+    h.setGrouped(groups)
+    h.setTranscriptView('compact')
+    const view = render(<h.ChatView {...h.props} />)
+    const header = view.container.querySelector<HTMLButtonElement>('[data-process-activity]')!
+    expect(header.getAttribute('data-process-activity')).toBe('thinking')
+    expect(header.textContent).toBe(title)
+    act(() => { h.setTranscriptView('standard') })
+    expect(header.textContent).toBe(`${title}${h.props.t('message.turnProcess.separator')}weighing results`)
+  })
+
+  it('holds the completed-work thinking title for its minimum time when a tool starts', () => {
+    vi.useFakeTimers()
+    try {
+      const snapshot = chatSnapshotFixture({ nodes: [user(1, 'inside')] })
+      const h = makeHarness({}, {}, snapshot)
+      const key = 'thinking-then-tool' as GroupKey
+      const groups = new ConversationGroupStore<ProcessGroupData>()
+      const install = (summary: ProcessGroupData['summary']): void => {
+        groups.prepareAndInstall({
+          entries: [{ kind: 'group', key }],
+          groups: { kind: 'replace', snapshots: [{
+            key, members: [{ kind: 'node', key: snapshot.order[0] as NodeKey }], data: { turn: 1, closed: false, summary },
+          }] },
+        }, key => snapshot.nodes.get(key))
+        groups.publish()
+      }
+      install({ counts: [{ kind: 'read', count: 1 }], running: undefined, runningDetail: '' })
+      h.setGrouped(groups)
+      h.setTranscriptView('compact')
+      const view = render(<h.ChatView {...h.props} />)
+      const header = view.container.querySelector<HTMLButtonElement>('[data-process-activity]')!
+      expect(header.textContent).toBe('已读取文件，正在思考下一步')
+      act(() => { install({ counts: [{ kind: 'read', count: 1 }, { kind: 'commands', count: 1 }], running: 'commands', runningDetail: 'pwd' }) })
+      expect(header.textContent).toBe('已读取文件，正在思考下一步')
+      act(() => { vi.advanceTimersByTime(150) })
+      expect(header.textContent).toBe('正在运行命令')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('passes independently keyed group parts to business Node renderers', () => {
     const snapshot = chatSnapshotFixture({ nodes: [assistant(1, 'answer')] })
     const h = makeHarness({}, {}, snapshot)
@@ -1324,6 +1558,23 @@ describe('ChatView', () => {
     const preview = view.getByRole('tooltip')
     expect(preview.textContent).toContain('first prompt')
     expect(preview.textContent).toContain('first response')
+  })
+
+  it('returns focus to the transcript only when the focused rail becomes hidden', async () => {
+    const h = makeHarness({ nodes: [userInTurn(1, 'first prompt', 1), userInTurn(2, 'second prompt', 2)] })
+    const view = render(<h.ChatView {...h.props} />)
+    const rail = view.getByRole('navigation')
+    const mark = await view.findByRole('button', { name: '跳转到第 1 轮' })
+    act(() => { mark.focus(); mark.blur() })
+    expect(document.activeElement).toBe(document.body)
+
+    act(() => {
+      mark.focus()
+      rail.style.display = 'none'
+      mark.blur()
+    })
+    expect(document.activeElement?.contains(view.getByText('second prompt'))).toBe(true)
+    expect(document.activeElement).not.toBe(document.body)
   })
 
   it('jumps to a turn anchor and reflows stable marks after an older page arrives', async () => {
@@ -1449,6 +1700,19 @@ describe('ChatView', () => {
     await act(async () => { releaseJump?.() })
   })
 
+  it('keeps the history start marker across remounts from the Session fact', () => {
+    const h = makeHarness({ nodes: [user(1, 'prompt'), assistant(2, 'answer')] }, {
+      hasMore: false, historyWasPartial: true,
+    })
+    const first = render(<h.ChatView {...h.props} />)
+    expect(first.getByRole('button', { name: '已到会话开头' }).hasAttribute('disabled')).toBe(true)
+    first.unmount()
+    const second = render(<h.ChatView {...h.props} />)
+    expect(second.getByRole('button', { name: '已到会话开头' }).hasAttribute('disabled')).toBe(true)
+    act(() => { h.setSession({ historyWasPartial: false }) })
+    expect(second.queryByRole('button', { name: '已到会话开头' })).toBeNull()
+  })
+
   it('holds a jump issued while a plain pull owns the pager and resumes it when the pull settles', async () => {
     const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
     const h = makeHarness({ nodes: later }, { hasMore: true, loadingOlder: true })
@@ -1554,7 +1818,7 @@ describe('ChatView', () => {
     expect(h.toolOwners[0]).toMatchObject({ callId: 'w1', toolName: '' })
   })
 
-  it('prepend keeps the reader\'s latest pending-request scroll position anchored', () => {
+  it('prepend keeps the reader\'s latest pending-request scroll position anchored', async () => {
     const h = makeHarness(
       { nodes: [user(9, 'first visible'), user(10, 'next visible')] },
       { hasMore: true },
@@ -1578,17 +1842,19 @@ describe('ChatView', () => {
     Object.defineProperty(scroller, 'clientHeight', { value: 200, writable: true })
     readerScroll(scroller, 50)
     fireEvent.click(view.getByText('加载更早'))
-    act(() => { h.set({ loadingOlder: true }) })
+    await historyFrame()
     // The reader moves after the request starts; this, not the click-time
     // row, is the intent the arriving page must preserve.
     firstTop = -200
     nextTop = 60
     readerScroll(scroller, 90)
-    Object.defineProperty(scroller, 'scrollHeight', { value: 1300, writable: true })
-    nextTop = 560
-    act(() => {
-      h.set({ nodes: [assistant(2, 'older'), user(9, 'first visible'), user(10, 'next visible')], loadingOlder: false })
-    })
+    act(() => { h.prepareOlder(() => {
+      Object.defineProperty(scroller, 'scrollHeight', { value: 1300, writable: true })
+      nextTop = 560
+      h.set({ nodes: [assistant(2, 'older'), user(9, 'first visible'), user(10, 'next visible')] })
+    }) })
+    await historyFrame()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
     expect(scroller.scrollTop).toBe(590) // latest 90 + the anchored row's 500px prepend shift
   })
 
@@ -1597,7 +1863,7 @@ describe('ChatView', () => {
     { mode: 'detailed', anchor: 'group' },
     { mode: 'compact', anchor: 'node' }, { mode: 'standard', anchor: 'node' }, { mode: 'detailed', anchor: 'node' },
   ] as const)(
-    'keeps the first visible item in place when paging inserts a steering boundary ($mode, $anchor)', ({ mode, anchor }) => {
+    'keeps the first visible item in place when paging inserts a steering boundary ($mode, $anchor)', async ({ mode, anchor }) => {
       const tool = (seq: number, id: string) => ({ ...toolResult(seq, id), turn: 1 })
       const initial = { nodes: [tool(4, 'retained'), assistant(6, 'answer', 1, 2)], turnEnds: new Map([[1, 7]]) }
       let source = chatSnapshotFixture(initial)
@@ -1638,14 +1904,17 @@ describe('ChatView', () => {
       expect(pinned.hasAttribute('data-chat-paging-anchor')).toBe(true)
       expect(controlSeat.hasAttribute('data-chat-paging-anchor')).toBe(false)
       expect(group.hasAttribute('data-chat-paging-anchor')).toBe(anchor !== 'node')
-      act(() => {
+      await historyFrame()
+      act(() => { h.prepareOlder(() => {
         paged = true
         source = chatSnapshotFixture({ ...initial, nodes: [
           tool(1, 'earlier'), steering(2, 'historical direction', 1), tool(3, 'before-retained'), ...initial.nodes,
         ] }, source)
         h.set({ chat: installGroupedSnapshot(builder, state, groups, source) })
         h.setGrouped(groups)
-      })
+      }) })
+      await historyFrame()
+      expect(h.consumeOlder).toHaveBeenCalledOnce()
 
       expect(pinned.getBoundingClientRect().top).toBe(expectedTop)
       expect(scroller.scrollTop).toBe(expectedScroll)
@@ -1669,7 +1938,7 @@ describe('ChatView', () => {
     { mode: 'compact', hasProcess: false, hasSteering: true },
     { mode: 'standard', hasProcess: false, hasSteering: true },
     { mode: 'detailed', hasProcess: false, hasSteering: true },
-  ] as const)('keeps the loaded message anchored when paging exposes steering inside a closed Turn ($mode, process=$hasProcess, steer=$hasSteering)', ({ mode, hasProcess, hasSteering }) => {
+  ] as const)('keeps the loaded message anchored when paging exposes steering inside a closed Turn ($mode, process=$hasProcess, steer=$hasSteering)', async ({ mode, hasProcess, hasSteering }) => {
     const tool = (seq: number, id: string) => ({ ...toolResult(seq, id), turn: 1 })
     const initial = {
       nodes: [
@@ -1713,13 +1982,16 @@ describe('ChatView', () => {
     expect(control.hasAttribute('data-chat-paging-anchor')).toBe(false)
     fireEvent.click(view.getByText('加载更早'))
 
-    act(() => {
+    await historyFrame()
+    act(() => { h.prepareOlder(() => {
       source = chatSnapshotFixture({ ...initial, nodes: [
         tool(1, 'earlier-work'), steering(2, 'earlier direction', 1), tool(3, 'following-work'), ...initial.nodes,
       ] }, source)
       h.set({ chat: installGroupedSnapshot(builder, state, groups, source) })
       h.setGrouped(groups)
-    })
+    }) })
+    await historyFrame()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
 
     const steer = view.container.querySelector<HTMLElement>('[data-chat-node-key="fixture:steering:2"]')!
     const rows = visibleRows()
@@ -1766,7 +2038,7 @@ describe('ChatView', () => {
     }
   })
 
-  it('anchors the first transcript row for paging regardless of the viewport reading line', () => {
+  it('anchors the first transcript row for a prepared page consumed at the top without reading hit tests', async () => {
     const originalHitTest = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint')
     const nodes = Array.from({ length: 16 }, (_, index) => user(20 + index, `row ${String(index)}`))
     const h = makeHarness(
@@ -1785,13 +2057,13 @@ describe('ChatView', () => {
       vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
         rowRectCalls += 1
         const shift = prepended ? (index === 8 ? 400 : 500) : 0
-        const top = 20 + (index - 8) * 60 + shift
+        const top = 20 + index * 60 + shift - scroller.scrollTop
         return { top, bottom: top + 40 } as DOMRect
       })
     })
     Object.defineProperty(scroller, 'scrollHeight', { value: 800, writable: true })
     Object.defineProperty(scroller, 'clientHeight', { value: 200, writable: true })
-    readerScroll(scroller, 50)
+    readerScroll(scroller, 0)
 
     const hitTest = vi.fn((_x: number, _y: number): Element[] => [])
     Object.defineProperty(document, 'elementsFromPoint', {
@@ -1802,14 +2074,19 @@ describe('ChatView', () => {
       rowRectCalls = 0
       fireEvent.click(view.getByText('加载更早'))
       expect(hitTest).not.toHaveBeenCalled()
-      expect(rowRectCalls).toBe(1)
-
-      Object.defineProperty(scroller, 'scrollHeight', { value: 1_300, writable: true })
-      prepended = true
-      act(() => {
+      expect(rowRectCalls).toBe(0)
+      await historyFrame()
+      act(() => { h.prepareOlder(() => {
+        expect(hitTest).not.toHaveBeenCalled()
+        expect(rowRectCalls).toBe(1)
+        Object.defineProperty(scroller, 'scrollHeight', { value: 1_300, writable: true })
+        prepended = true
         h.setChat({ nodes: [assistant(2, 'older'), ...nodes] })
-      })
-      expect(scroller.scrollTop).toBe(550)
+      }) })
+      await historyFrame()
+      expect(h.consumeOlder).toHaveBeenCalledOnce()
+      expect(scroller.scrollTop).toBe(500)
+      expect(rows[0]!.getBoundingClientRect().top).toBe(20)
       expect(h.chatScroll.read()?.anchorKey).toBe('fixture:user:20')
     } finally {
       if (originalHitTest !== undefined) {
@@ -1848,6 +2125,59 @@ describe('ChatView', () => {
       ])
   })
 
+  it('updates the user-before chain without remounting message content or decorating steering', () => {
+    const h = makeHarness({ nodes: [userInTurn(1, 'question', 1), steering(2, 'direction', 1)] })
+    const origin = vi.fn<UserChainRenderer>((_key, owner) => <span data-test-origin="">{owner.kind}</span>)
+    const empty = vi.fn<UserChainRenderer>(() => null)
+    const view = render(<h.ChatView {...h.props} />)
+    const userRow = view.container.querySelector<HTMLElement>('[data-chat-flow-kind="user"]')!
+    const steeringRow = view.container.querySelector<HTMLElement>('[data-chat-flow-kind="steering"]')!
+    expect(userRow).not.toBeNull()
+    expect(steeringRow).not.toBeNull()
+    const bubble = userRow.querySelector('[data-message-bubble]')
+    const text = within(userRow).getByText('question').firstChild
+    const copy = within(userRow).getByRole('button', { name: '复制' })
+    const actions = copy.closest('[data-clock]')
+    const steeringBubble = steeringRow.querySelector('[data-message-bubble]')
+    const steeringText = within(steeringRow).getByText('direction').firstChild
+    const steeringCopy = within(steeringRow).getByRole('button', { name: '复制' })
+    expect(bubble).not.toBeNull()
+    expect(text?.nodeType).toBe(Node.TEXT_NODE)
+    expect(actions).not.toBeNull()
+    expect(steeringBubble).not.toBeNull()
+    expect(steeringText?.nodeType).toBe(Node.TEXT_NODE)
+    expect(origin).not.toHaveBeenCalled()
+    expect(view.container.querySelector('[data-test-origin]')).toBeNull()
+
+    for (const renderer of [origin, empty, undefined]) {
+      act(() => { h.setOriginRenderer(renderer) })
+
+      expect(view.container.querySelector('[data-chat-flow-kind="user"]')).toBe(userRow)
+      expect(userRow.querySelector('[data-message-bubble]')).toBe(bubble)
+      expect(within(userRow).getByText('question').firstChild).toBe(text)
+      expect(within(userRow).getByRole('button', { name: '复制' })).toBe(copy)
+      expect(copy.closest('[data-clock]')).toBe(actions)
+      expect(view.container.querySelector('[data-chat-flow-kind="steering"]')).toBe(steeringRow)
+      expect(steeringRow.querySelector('[data-message-bubble]')).toBe(steeringBubble)
+      expect(within(steeringRow).getByText('direction').firstChild).toBe(steeringText)
+      expect(within(steeringRow).getByRole('button', { name: '复制' })).toBe(steeringCopy)
+      expect(steeringRow.querySelector('[data-test-origin]')).toBeNull()
+      const label = userRow.querySelector('[data-test-origin]')
+      if (renderer === origin) {
+        expect(label?.textContent).toBe('user')
+        expect(label!.compareDocumentPosition(bubble!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+      } else {
+        expect(label).toBeNull()
+      }
+    }
+    expect(origin).toHaveBeenCalledExactlyOnceWith(
+      'conversation.chat.user.before', { source: null, kind: 'user' }, { fallback: null },
+    )
+    expect(empty).toHaveBeenCalledExactlyOnceWith(
+      'conversation.chat.user.before', { source: null, kind: 'user' }, { fallback: null },
+    )
+  })
+
   it('renders Host-pending steering at the flow tail and hands off to the durable node', withClock(2_000, () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', {
@@ -1872,7 +2202,7 @@ describe('ChatView', () => {
     }
     const h = makeHarness(
       { nodes: [assistant(1, 'working')], turnTimings: new Map([[1, { startTime: 0 }]]) },
-      { testInbox: { 'next-turn': [queued], 'next-step': [pending] }, running: true },
+      { inbox: testInboxView({ queue: [queued], steering: [pending] }), running: true },
     )
     const view = render(<h.ChatView {...h.props} />)
 
@@ -1890,7 +2220,7 @@ describe('ChatView', () => {
       & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
 
     act(() => {
-      h.setSession({ testInbox: { 'next-turn': [queued], 'next-step': [] } })
+      h.setSession({ inbox: testInboxView({ queue: [queued] }) })
       h.setChat({
         nodes: [
           assistant(1, 'working'),
@@ -1928,10 +2258,10 @@ describe('ChatView', () => {
 
   it('keeps pending file mentions non-interactive until admission enables the reference injector', () => {
     const pending: InboxState['next-step'][number] = {
-      id: MessageId('pending-file-mention'), role: 'user', source: { kind: 'user' },
+      id: brandString<MessageId>('pending-file-mention'), role: 'user', source: { kind: 'user' },
       content: [{ type: 'text', text: 'Read @src/review.ts' }],
     }
-    const h = makeHarness({}, { testInbox: { 'next-turn': [], 'next-step': [pending] }, running: true })
+    const h = makeHarness({}, { inbox: testInboxView({ steering: [pending] }), running: true })
     const view = render(<h.ChatView {...h.props} />)
     const mention = view.getByText('review.ts')
     expect(mention.closest('[data-pending-steering]')).not.toBeNull()
@@ -1940,7 +2270,7 @@ describe('ChatView', () => {
     expect(h.openUserFile).not.toHaveBeenCalled()
     expect(h.openFile).not.toHaveBeenCalled()
     act(() => {
-      h.setSession({ testInbox: { 'next-turn': [], 'next-step': [] } })
+      h.setSession({ inbox: EMPTY_INBOX_DISPLAY })
       h.setChat({ nodes: [{
         kind: 'steering', messageId: pending.id, seq: 1, time: 1_000,
         content: pending.content, source: pending.source,
@@ -1952,185 +2282,413 @@ describe('ChatView', () => {
     expect(h.openFile).not.toHaveBeenCalled()
   })
 
-  it('keeps a later pending occurrence visible when it reuses a durable MessageId', () => {
-    const pending = {
-      id: 'steer-occurrence-later' as never,
-      role: 'user' as const,
-      source: { kind: 'user' as const },
-      content: [{ type: 'text' as const, text: 'same steering' }],
-      preview: 'same steering',
-      text: 'same steering',
+  it('keeps next-input deferred collapse open when subsequent-step steering enters inbox.admitting', () => {
+    const nodes = [
+      userInTurn(1, 'first prompt', 1),
+      assistant(2, 'turn 1 answer', 1, 1),
+      assistant(3, 'turn 2 step 1 work', 2, 1),
+    ]
+    const base = chatSnapshotFixture({
+      nodes,
+      turnTimings: new Map([[1, { startTime: 1_000, endTime: 2_000 }], [2, { startTime: 3_000 }]]),
+      turnEnds: new Map([[1, 2]]),
+    })
+    const turn2 = base.timeline.turns.get(2)!
+    const step1 = {
+      turn: 2,
+      step: 1,
+      start: { type: 'step/start' as const, seq: SessionSeq(3), time: 3_000, data: { turn: 2, step: 1 } },
+      end: { type: 'step/end' as const, seq: SessionSeq(4), time: 3_500, data: { turn: 2, step: 1 } },
+      status: 'closed' as const,
+      data: turn2.data as never,
     }
-    const h = makeHarness({
-      nodes: [{
-        kind: 'user', seq: 2, time: 2_000,
-        content: pending.content, source: null,
-      }],
-    }, { testInbox: { 'next-turn': [], 'next-step': [pending] }, running: true })
-    const view = render(<h.ChatView {...h.props} />)
-
-    expect(view.getAllByText('same steering')).toHaveLength(2)
-    expect(view.container.querySelectorAll('[data-pending-steering]')).toHaveLength(1)
-  })
-
-  it('renders local submission echoes at the flow tail and swaps atomically with the durable node', () => {
+    const turns = new Map(base.timeline.turns)
+    turns.set(2, { ...turn2, steps: [step1] })
+    const snapshot: ChatSnapshot = { ...base, timeline: { ...base.timeline, turns } }
     const h = makeHarness(
-      { nodes: [assistant(1, 'working')] },
-      {
-        pendingSubmissions: [
-          {
-            requestId: 'req-1' as never, placement: 'transcript',
-            time: 5_000, text: '即发即显', attachments: [],
-          },
-        ],
-      },
+      {},
+      { running: true, inbox: EMPTY_INBOX_DISPLAY },
+      snapshot,
     )
-    const view = render(<h.ChatView {...h.props} />)
-    expect(view.getByText('即发即显').closest('[data-submission-echo]')).not.toBeNull()
-    const echo = view.getByText('即发即显').closest('[data-submission-echo]')
-    act(() => { h.setSession({ testInbox: { 'next-step': [], 'next-turn': [{
-      id: 'idle-occurrence' as never, role: 'user', source: { kind: 'user', rpcId: 'req-1' as never },
-      content: [{ type: 'text', text: '即发即显' }],
-    }] } }) })
-    expect(view.getByText('即发即显').closest('[data-submission-echo]')).toBe(echo)
-    act(() => { h.setSession({ testInbox: { 'next-step': [], 'next-turn': [] } }) })
-    expect(view.getByText('即发即显').closest('[data-submission-echo]')).toBe(echo)
+    h.setCollapseTiming('next-input')
+    const receivedDefer: boolean[] = []
+    const origSlot = h.props.renderSlot
+    h.props.renderSlot = ((name: string, props: Record<string, unknown>, opts: unknown) => {
+      if (name === 'conversation.chat.flow') receivedDefer.push(Boolean(props.deferCollapse))
+      return (origSlot as (...args: unknown[]) => unknown)(name, props, opts)
+    }) as typeof origSlot
+    render(<h.ChatView {...h.props} />)
+    expect(receivedDefer.at(-1)).toBe(true)
 
-    // The durable node arrives while the echo is STILL in the session
-    // snapshot: the render-time rpcId dedupe keeps exactly one bubble.
+    // Subsequent-step steering claimed into inbox.admitting while Turn 2 already has an open Step 1 node.
     act(() => {
-      h.setChat({
-        nodes: [
-          assistant(1, 'working'),
-          {
-            kind: 'user', seq: 2, time: 2_000,
-            content: [{ type: 'text', text: '即发即显' }] as never,
-            source: { kind: 'user', rpcId: 'req-1' },
-          },
-        ],
+      h.setSession({
+        inbox: testInboxView({
+          admitting: [{
+            id: 'steer-step-2' as never, role: 'user',
+            source: { kind: 'user', rpcId: 'req-steer-2' as never },
+            content: [{ type: 'text', text: 'mid-turn steer' }],
+          }],
+        }),
       })
     })
-    expect(view.getAllByText('即发即显')).toHaveLength(1)
-    expect(view.container.querySelector('[data-submission-echo]')).toBeNull()
+    expect(receivedDefer.at(-1)).toBe(true)
+  })
 
-    // The delayed snapshot retirement changes nothing visible.
-    act(() => { h.setSession({ pendingSubmissions: [] }) })
-    expect(view.getAllByText('即发即显')).toHaveLength(1)
+  it('keeps next-input collapse released when first-step step/start arrives before user/message', () => {
+    const base = chatSnapshotFixture({
+      nodes: [userInTurn(1, 'first prompt', 1), assistant(2, 'turn 1 answer', 1, 1)],
+      turnTimings: new Map([[1, { startTime: 1_000, endTime: 2_000 }], [2, { startTime: 3_000 }]]),
+      turnEnds: new Map([[1, 2]]),
+    })
+    const turn2 = base.timeline.turns.get(2)!
+    const openStep1 = {
+      turn: 2,
+      step: 1,
+      start: { type: 'step/start' as const, seq: SessionSeq(3), time: 3_000, data: { turn: 2, step: 1 } },
+      end: undefined,
+      status: 'open' as const,
+      data: turn2.data as never,
+    }
+    const turns = new Map(base.timeline.turns)
+    turns.set(2, { ...turn2, steps: [openStep1] })
+    const snapshot: ChatSnapshot = { ...base, timeline: { ...base.timeline, turns } }
+    const h = makeHarness(
+      {},
+      {
+        running: true,
+        inbox: testInboxView({
+          admitting: [{
+            id: 'opening-step-1' as never, role: 'user',
+            source: { kind: 'user', rpcId: 'req-open-1' as never },
+            content: [{ type: 'text', text: 'next turn opening' }],
+          }],
+        }),
+      },
+      snapshot,
+    )
+    h.setCollapseTiming('next-input')
+    const receivedDefer: boolean[] = []
+    const origSlot = h.props.renderSlot
+    h.props.renderSlot = ((name: string, props: Record<string, unknown>, opts: unknown) => {
+      if (name === 'conversation.chat.flow') receivedDefer.push(Boolean(props.deferCollapse))
+      return (origSlot as (...args: unknown[]) => unknown)(name, props, opts)
+    }) as typeof origSlot
+    const view = render(<h.ChatView {...h.props} />)
+    expect(receivedDefer.at(-1)).toBe(false)
+    // Open step 1 before durable user/message is still the Turn's opening input, not mid-turn steering.
+    expect(view.getByText('next turn opening').closest('[data-chat-steering-batch]')).toBeNull()
+  })
+
+  it('renders a local echo in Chat once inbox.admitting includes it and releases next-input collapse', () => {
+    const localEcho: PendingSubmission = {
+      requestId: 'req-idle-direct' as never, placement: 'queued',
+      time: 1, text: 'idle direct bubble', attachments: [],
+    }
+    const h = makeHarness(
+      {},
+      {
+        running: false,
+        inbox: testInboxView({ queue: [localEcho] }),
+      },
+      chatSnapshotFixture({ nodes: [userInTurn(1, 'older', 1), assistant(2, 'older reply', 1, 1)] }),
+    )
+    h.setCollapseTiming('next-input')
+    const receivedDefer: boolean[] = []
+    const origSlot = h.props.renderSlot
+    h.props.renderSlot = ((name: string, props: Record<string, unknown>, opts: unknown) => {
+      if (name === 'conversation.chat.flow') receivedDefer.push(Boolean(props.deferCollapse))
+      return (origSlot as (...args: unknown[]) => unknown)(name, props, opts)
+    }) as typeof origSlot
+    const view = render(<h.ChatView {...h.props} />)
+    expect(view.queryByText('idle direct bubble')).toBeNull()
+    expect(receivedDefer.at(-1)).toBe(true)
+
+    act(() => {
+      h.setSession({
+        running: true,
+        inbox: testInboxView({
+          admitting: [localEcho],
+          latestLocalChat: { requestId: localEcho.requestId, steers: false },
+        }),
+      })
+    })
+    const localBubble = view.getByText('idle direct bubble').closest('[data-submission-echo]')
+    expect(view.getAllByText('idle direct bubble')).toHaveLength(1)
+    expect(localBubble).not.toBeNull()
+    expect(receivedDefer.at(-1)).toBe(false)
+  })
+
+  it('marks Host-projected admitting rows with data-inbox-admitting and sets batchStart on mid-turn steering admitting rows', () => {
+    const midTurnSteerA = {
+      id: 'mid-steer-a' as never, role: 'user' as const,
+      source: { kind: 'user' as const, rpcId: 'req-mid-steer-a' as never },
+      content: [{ type: 'text' as const, text: 'mid-turn steer A' }],
+    }
+    const midTurnSteerB = {
+      id: 'mid-steer-b' as never, role: 'user' as const,
+      source: { kind: 'user' as const, rpcId: 'req-mid-steer-b' as never },
+      content: [{ type: 'text' as const, text: 'mid-turn steer B' }],
+    }
+    const base = chatSnapshotFixture({
+      nodes: [userInTurn(1, 'opening', 1), assistant(2, 'working', 1, 1)],
+      turnTimings: new Map([[1, { startTime: 1_000 }]]),
+    })
+    const turn1 = base.timeline.turns.get(1)!
+    const step1 = {
+      turn: 1,
+      step: 1,
+      start: { type: 'step/start' as const, seq: SessionSeq(1), time: 1_000, data: { turn: 1, step: 1 } },
+      end: { type: 'step/end' as const, seq: SessionSeq(2), time: 1_500, data: { turn: 1, step: 1 } },
+      status: 'closed' as const,
+      data: turn1.data as never,
+    }
+    const turns = new Map(base.timeline.turns)
+    turns.set(1, { ...turn1, steps: [step1] })
+    const snapshot: ChatSnapshot = { ...base, timeline: { ...base.timeline, turns } }
+    const h = makeHarness({}, {
+      running: true,
+      inbox: testInboxView({ admitting: [midTurnSteerA, midTurnSteerB] }),
+    }, snapshot)
+    const view = render(<h.ChatView {...h.props} />)
+    const rowA = view.getByText('mid-turn steer A').closest('[data-inbox-admitting]')
+    const rowB = view.getByText('mid-turn steer B').closest('[data-inbox-admitting]')
+    expect(rowA?.getAttribute('data-chat-steering-batch')).toBe('start')
+    expect(rowB?.getAttribute('data-chat-steering-batch')).toBeNull()
+
+    // Once A lands as a durable steering node at the tail, remaining B keeps 4px intra-batch spacing.
+    const landedA = { ...steering(3, 'mid-turn steer A', 1), source: midTurnSteerA.source, batchStart: true as const }
+    const afterALanded = chatSnapshotFixture({
+      nodes: [userInTurn(1, 'opening', 1), assistant(2, 'working', 1, 1), landedA],
+      turnTimings: new Map([[1, { startTime: 1_000 }]]),
+    })
+    const turnsAfterA = new Map(afterALanded.timeline.turns)
+    turnsAfterA.set(1, { ...afterALanded.timeline.turns.get(1)!, steps: [step1] })
+    act(() => {
+      h.set({
+        inbox: testInboxView({ admitting: [midTurnSteerB] }),
+        chat: { ...afterALanded, timeline: { ...afterALanded.timeline, turns: turnsAfterA } },
+      })
+    })
+    const remainingB = view.getByText('mid-turn steer B').closest('[data-inbox-admitting]')
+    expect(remainingB).not.toBeNull()
+    expect(remainingB?.getAttribute('data-chat-steering-batch')).toBeNull()
+  })
+
+  it('keeps ordinary 4px spacing on a remaining opening-batch admitting message after an earlier opening input lands', () => {
+    const openingSecond = {
+      id: 'opening-second' as never, role: 'user' as const,
+      source: { kind: 'user' as const, rpcId: 'req-opening-second' as never },
+      content: [{ type: 'text' as const, text: 'opening second' }],
+    }
+    const h = makeHarness({
+      nodes: [userInTurn(1, 'preserved steer S', 1)],
+      turnTimings: new Map([[1, { startTime: 1_000 }]]),
+    }, {
+      running: true,
+      inbox: testInboxView({ admitting: [openingSecond] }),
+    })
+    const view = render(<h.ChatView {...h.props} />)
+    const row = view.getByText('opening second').closest('[data-inbox-admitting]')
+    expect(row).not.toBeNull()
+    expect(row?.getAttribute('data-chat-steering-batch')).toBeNull()
+  })
+
+  it('does not pull an away reader to the tail when a remote or previously queued message enters inbox.admitting', () => {
+    const h = makeHarness({ nodes: [userInTurn(1, 'q', 1), assistant(2, 'a', 1, 1)] }, { running: false })
+    const view = render(<h.ChatView {...h.props} />)
+    const scroller = view.container.querySelector('[data-chat-flow]')!.parentElement!
+    installScrollMetrics(scroller, 1_000, 300)
+    readerScroll(scroller, 120)
+
+    act(() => {
+      h.setSession({
+        running: true,
+        inbox: testInboxView({
+          admitting: [{
+            id: 'remote-admitting' as never, role: 'user',
+            source: { kind: 'user', rpcId: 'req-remote' as never },
+            content: [{ type: 'text', text: 'from another tab' }],
+          }],
+        }),
+      })
+    })
+    expect(view.getByText('from another tab').closest('[data-inbox-admitting]')).not.toBeNull()
+    expect(scroller.scrollTop).toBe(120)
+    expect(view.getByLabelText('回到底部')).toBeTruthy()
+  })
+
+  it('keeps next-input collapse released when first-step auto-compaction starts before step/start', () => {
+    const turn1 = [
+      userInTurn(1, 'first prompt', 1),
+      assistant(2, 'turn 1 answer', 1, 1),
+    ]
+    const openingAdmitting = [{
+      id: 'opening-msg-2' as never, role: 'user' as const,
+      source: { kind: 'user' as const, rpcId: 'req-turn-2' as never },
+      content: [{ type: 'text' as const, text: 'turn 2 prompt' }],
+    }]
+    const h = makeHarness(
+      {
+        nodes: turn1,
+        turnTimings: new Map([[1, { startTime: 1_000, endTime: 2_000 }], [2, { startTime: 3_000 }]]),
+        turnEnds: new Map([[1, 2]]),
+      },
+      { running: true, inbox: testInboxView({ admitting: openingAdmitting }) },
+    )
+    h.setCollapseTiming('next-input')
+    const receivedDefer: boolean[] = []
+    const origSlot = h.props.renderSlot
+    h.props.renderSlot = ((name: string, props: Record<string, unknown>, opts: unknown) => {
+      if (name === 'conversation.chat.flow') receivedDefer.push(Boolean(props.deferCollapse))
+      return (origSlot as (...args: unknown[]) => unknown)(name, props, opts)
+    }) as typeof origSlot
+    const view = render(<h.ChatView {...h.props} />)
+    expect(receivedDefer.at(-1)).toBe(false)
+    expect(view.getByText('turn 2 prompt').closest('[data-chat-steering-batch]')).toBeNull()
+
+    // Pre-step compaction on open Turn 2 lands on location.kind === 'turn' before any step/start.
+    act(() => {
+      h.setChat({ nodes: [...turn1, { ...compaction({ seq: 3 }), turn: 2 } as CompactionSummaryNode & { turn: number }] })
+    })
+    expect(receivedDefer.at(-1)).toBe(false)
+    expect(view.getByText('turn 2 prompt').closest('[data-chat-steering-batch]')).toBeNull()
+  })
+
+  it('renders a Host-only admitting bubble and releases next-input collapse without scrolling an away reader', () => {
+    const turn1 = [
+      userInTurn(1, 'first prompt', 1),
+      assistant(2, 'turn 1 answer', 1, 1),
+    ]
+    const remoteAdmitting = {
+      id: 'remote-queued-msg' as never, role: 'user' as const,
+      source: { kind: 'user' as const, rpcId: 'req-remote-queued' as never },
+      content: [{ type: 'text' as const, text: 'from queue or another tab' }],
+    }
+    const h = makeHarness(
+      {
+        nodes: turn1,
+        turnTimings: new Map([[1, { startTime: 1_000, endTime: 2_000 }]]),
+        turnEnds: new Map([[1, 2]]),
+      },
+      { running: false, inbox: EMPTY_INBOX_DISPLAY },
+    )
+    h.setCollapseTiming('next-input')
+    const receivedDefer: boolean[] = []
+    const origSlot = h.props.renderSlot
+    h.props.renderSlot = ((name: string, props: Record<string, unknown>, opts: unknown) => {
+      if (name === 'conversation.chat.flow') receivedDefer.push(Boolean(props.deferCollapse))
+      return (origSlot as (...args: unknown[]) => unknown)(name, props, opts)
+    }) as typeof origSlot
+    const view = render(<h.ChatView {...h.props} />)
+    const scroller = view.container.querySelector('[data-chat-flow]')!.parentElement!
+    installScrollMetrics(scroller, 1_000, 300)
+    const scrollTo = vi.fn()
+    scroller.scrollTo = scrollTo
+    readerScroll(scroller, 120)
+    expect(receivedDefer.at(-1)).toBe(true)
+
+    // Host claims the message into inbox.admitting (no local PendingSubmission).
+    act(() => {
+      h.setSession({
+        running: true,
+        inbox: testInboxView({ admitting: [remoteAdmitting] }),
+      })
+    })
+    const bubble = view.getByText('from queue or another tab').closest('[data-inbox-admitting]')
+    expect(bubble).not.toBeNull()
+    expect(receivedDefer.at(-1)).toBe(false)
+    expect(scroller.scrollTop).toBe(120)
+    expect(scrollTo).not.toHaveBeenCalled()
+
+    // Durable user/message replaces the reconciled admitting bubble cleanly.
+    act(() => {
+      h.setSession({ inbox: EMPTY_INBOX_DISPLAY })
+      h.setChat({
+        nodes: [
+          ...turn1,
+          { ...user(3, 'from queue or another tab'), messageId: remoteAdmitting.id, source: remoteAdmitting.source },
+        ],
+        turnTimings: new Map([[1, { startTime: 1_000, endTime: 2_000 }], [2, { startTime: 3_000 }]]),
+        turnEnds: new Map([[1, 2]]),
+      })
+    })
+    expect(view.getAllByText('from queue or another tab')).toHaveLength(1)
+    expect(view.getByText('from queue or another tab').closest('[data-inbox-admitting]')).toBeNull()
   })
 
   it.each(['compact', 'standard', 'detailed'] as const)(
-    'keeps the opening echo above a new Turn title and steering below it (%s)', (mode) => {
+    'keeps a claimed opening message above a new Turn title and steering below it (%s)', (mode) => {
       const opening = {
-        requestId: 'opening' as never, placement: 'transcript' as const,
-        time: 5_000, text: 'opening input', attachments: [],
+        id: 'opening-msg' as never, role: 'user' as const,
+        source: { kind: 'user' as const, rpcId: 'opening' as never },
+        content: [{ type: 'text' as const, text: 'opening input' }],
       }
-      const steer = {
-        requestId: 'steer' as never, placement: 'steering' as const,
+      const steer: PendingSubmission = {
+        requestId: 'steer' as never, placement: 'steering',
         time: 6_000, text: 'later steering', attachments: [],
       }
-      const h = makeHarness({}, { pendingSubmissions: [opening, steer] })
+      const h = makeHarness({}, {
+        inbox: testInboxView({ admitting: [opening], steering: [steer] }),
+      })
       h.setTranscriptView(mode)
       const view = render(<h.ChatView {...h.props} />)
-      const echo = view.getByText(opening.text).closest('[data-submission-echo]')!
+      const openingBubble = view.getByText('opening input')
       const steeringEcho = view.getByText(steer.text).closest('[data-submission-echo]')!
       act(() => { h.setChat({ turnTimings: new Map([[1, { startTime: 1_000 }]]) }) })
       const title = view.container.querySelector('[data-chat-flow-kind="turn-process"]')!
       expect(title).not.toBeNull()
-      expect(view.getByText(opening.text).closest('[data-submission-echo]')).toBe(echo)
-      expect(echo.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(openingBubble.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
       expect(title.compareDocumentPosition(steeringEcho) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
       const admitted: UserMessageNode & { turn: number } = {
-        ...user(2, opening.text), turn: 1, source: { kind: 'user', rpcId: opening.requestId },
+        ...user(2, 'opening input'), turn: 1, source: { kind: 'user', rpcId: 'opening' },
       }
-      act(() => { h.setChat({ nodes: [admitted] }) })
-      expect(view.getAllByText(opening.text)).toHaveLength(1)
+      act(() => {
+        h.setSession({ inbox: testInboxView({ steering: [steer] }) })
+        h.setChat({ nodes: [admitted] })
+      })
+      expect(view.getAllByText('opening input')).toHaveLength(1)
       expect(view.getByText(steer.text).closest('[data-submission-echo]')).toBe(steeringEcho)
-      expect(view.getByText(opening.text).compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(view.getByText('opening input').compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     },
   )
 
-  it('hands off an opening echo when the Turn and input arrive in one render', () => {
-    const h = makeHarness({}, { pendingSubmissions: [{
-      requestId: 'same-frame' as never, placement: 'transcript', time: 1_000, text: 'same frame', attachments: [],
-    }] })
+  it('hands off a claimed opening message when the Turn and input arrive in one render', () => {
+    const h = makeHarness({}, { inbox: testInboxView({ admitting: [{
+      id: 'same-frame-msg' as never, role: 'user',
+      source: { kind: 'user', rpcId: 'same-frame' as never },
+      content: [{ type: 'text', text: 'same frame' }],
+    }] }) })
     const view = render(<h.ChatView {...h.props} />)
     const admitted: UserMessageNode & { turn: number } = {
       ...user(2, 'same frame'), turn: 1, source: { kind: 'user', rpcId: 'same-frame' },
     }
-    act(() => { h.setChat({ nodes: [admitted], turnTimings: new Map([[1, { startTime: 1_000 }]]) }) })
+    act(() => {
+      h.setSession({ inbox: EMPTY_INBOX_DISPLAY })
+      h.setChat({ nodes: [admitted], turnTimings: new Map([[1, { startTime: 1_000 }]]) })
+    })
     expect(view.getAllByText('same frame')).toHaveLength(1)
-    expect(view.container.querySelector('[data-submission-echo]')).toBeNull()
     expect(renderedFlowKinds(view.container)).toEqual(['user', 'turn-process'])
   })
 
-  it('matches echoes past an input Node whose payload carries no message source', () => {
-    const base = chatSnapshotFixture({ nodes: [user(1, 'question')] })
-    const snapshot = new ChatSnapshotBuilder().replace({
-      nodes: [...base.nodes.values(), {
-        key: 'plugin-input', id: 'plugin-input', kind: 'plugin-input', target: 'chat', anchorSeq: 2,
-        location: { kind: 'session' }, visibility: 'visible', groupTree: 'input', data: null,
-      }],
-      timeline: base.timeline,
+  const readClaimedFlow = (container: HTMLElement, items: readonly { id: unknown; content: readonly { text: string }[] }[]) =>
+    [...container.querySelectorAll<HTMLElement>(
+      '[class*="userRow"], [data-chat-flow-kind="turn-process"], [data-chat-running]',
+    )].map((element) => {
+      if (element.hasAttribute('data-chat-running')) return 'status'
+      if (element.matches('[data-chat-flow-kind="turn-process"]')) return 'title'
+      return String(items.find(input => element.textContent?.includes(input.content[0]!.text))?.id)
     })
-    const h = makeHarness({}, { pendingSubmissions: [{
-      requestId: 'pending' as never, placement: 'transcript', time: 1_000, text: 'pending text', attachments: [],
-    }] }, snapshot)
-    const view = render(<h.ChatView {...h.props} />)
-    expect(view.getByText('pending text')).toBeTruthy()
-    expect(view.container.querySelector('[data-submission-echo]')).not.toBeNull()
-  })
 
-  it.each(['ABC', 'ACB', 'BAC', 'BCA', 'CAB', 'CBA'])(
-    'uses the first local opening echo until Host admission identifies the input (%s)', (hostOrder) => {
-      const pending: SessionSnapshot['pendingSubmissions'] = ['A', 'B', 'C'].map(text => ({
-        requestId: text as never, placement: 'transcript' as const,
-        time: 1_000, text: `input ${text}`, attachments: [],
-      }))
-      const h = makeHarness({}, { pendingSubmissions: pending })
-      const view = render(<h.ChatView {...h.props} />)
-      const flow = () => [...view.container.querySelectorAll<HTMLElement>(
-        '[data-submission-echo], [data-chat-flow-kind="user"], [data-chat-flow-kind="turn-process"]',
-      )].map(element => element.matches('[data-chat-flow-kind="turn-process"]') ? 'title'
-        : pending.find(input => element.textContent?.includes(input.text))!.requestId
-          + (element.hasAttribute('data-submission-echo') ? '*' : ''))
-      expect(flow()).toEqual(['A*', 'B*', 'C*'])
-      const inbox: InboxState = { 'next-step': [], 'next-turn': hostOrder.split('').map(id => ({
-        id: id as never, role: 'user', source: { kind: 'user', rpcId: id as never },
-        content: [{ type: 'text', text: `input ${id}` }],
-      })) }
-      act(() => { h.setSession({ testInbox: inbox }) })
-      act(() => { h.setChat({ turnTimings: new Map([[1, { startTime: 1_000 }]]) }) })
-      expect(flow()).toEqual(['A*', 'title', 'B*', 'C*'])
-      const admitted: UserMessageNode & { turn: number } = {
-        ...user(2, `input ${hostOrder[0]}`), turn: 1,
-        source: { kind: 'user', rpcId: hostOrder[0] },
-      }
-      act(() => { h.setChat({ nodes: [admitted] }) })
-      expect(flow()).toEqual([hostOrder[0], 'title', ...pending
-        .filter(input => input.requestId !== hostOrder[0]).map(input => `${input.requestId}*`)])
-      act(() => { h.setSession({ pendingSubmissions: pending.filter(input => input.requestId !== hostOrder[0]) }) })
-      expect(view.getAllByText(`input ${hostOrder[0]}`)).toHaveLength(1)
-    },
-  )
-
-  it('keeps steering a stopped Turn left pending ahead of the next opening echo, in claim order', () => {
-    const local = (requestId: string, placement: 'steering' | 'transcript', text: string) => ({
-      requestId: requestId as never, placement, time: 1_000, text, attachments: [],
-    })
-    const steers = [local('s1', 'steering', 'steer one'), local('s2', 'steering', 'steer two')]
-    const next = local('next', 'transcript', 'next prompt')
-    const inbox: InboxState = { 'next-turn': [], 'next-step': steers.map(item => ({
-      id: item.requestId, role: 'user', source: { kind: 'user', rpcId: item.requestId },
-      content: [{ type: 'text', text: item.text }],
-    })) }
-    const h = makeHarness({}, { pendingSubmissions: [...steers, next], testInbox: inbox })
+  it('keeps claimed steering ahead of the claimed prompt in claim order before Turn title and status', () => {
+    const claimed = [
+      { id: 's1' as never, role: 'user' as const, source: { kind: 'user' as const, rpcId: 's1' as never }, content: [{ type: 'text' as const, text: 'steer one' }] },
+      { id: 's2' as never, role: 'user' as const, source: { kind: 'user' as const, rpcId: 's2' as never }, content: [{ type: 'text' as const, text: 'steer two' }] },
+      { id: 'next' as never, role: 'user' as const, source: { kind: 'user' as const, rpcId: 'next' as never }, content: [{ type: 'text' as const, text: 'next prompt' }] },
+    ]
+    const h = makeHarness({}, { inbox: testInboxView({ admitting: claimed }) })
     const view = render(<h.ChatView {...h.props} />)
-    const flow = () => [...view.container.querySelectorAll<HTMLElement>(
-      '[data-submission-echo], [data-chat-flow-kind="turn-process"], [data-chat-running]',
-    )].map(element => element.hasAttribute('data-chat-running') ? 'status'
-      : element.matches('[data-chat-flow-kind="turn-process"]') ? 'title'
-        : String([...steers, next].find(input => element.textContent?.includes(input.text))?.requestId))
-    // The next Turn's first claim logs the pending steering before the prompt.
+    const flow = () => readClaimedFlow(view.container, claimed)
     expect(flow()).toEqual(['s1', 's2', 'next'])
     act(() => { h.setSession({ running: true }) })
     expect(flow()).toEqual(['s1', 's2', 'next', 'status'])
@@ -2138,53 +2696,52 @@ describe('ChatView', () => {
     expect(flow()).toEqual(['s1', 's2', 'next', 'title', 'status'])
   })
 
-  it('keeps the rest of a stopped Turn\'s claim as echoes after the empty control as its rows become durable', () => {
-    const local = (requestId: string, placement: 'steering' | 'transcript', text: string) => ({
-      requestId: requestId as never, placement, time: 1_000, text, attachments: [],
-    })
-    const steers = [local('s1', 'steering', 'steer one'), local('s2', 'steering', 'steer two')]
-    const next = local('next', 'transcript', 'next prompt')
-    const inputs = [...steers, next]
+  it('keeps the rest of a claimed batch visible as its rows become durable', () => {
+    const claimed = [
+      { id: 's1' as never, role: 'user' as const, source: { kind: 'user' as const, rpcId: 's1' as never }, content: [{ type: 'text' as const, text: 'steer one' }] },
+      { id: 's2' as never, role: 'user' as const, source: { kind: 'user' as const, rpcId: 's2' as never }, content: [{ type: 'text' as const, text: 'steer two' }] },
+      { id: 'next' as never, role: 'user' as const, source: { kind: 'user' as const, rpcId: 'next' as never }, content: [{ type: 'text' as const, text: 'next prompt' }] },
+    ]
     const h = makeHarness({ turnTimings: new Map([[1, { startTime: 1_000 }]]) }, {
-      running: true, pendingSubmissions: inputs, testInbox: { 'next-turn': [], 'next-step': [] },
+      running: true, inbox: testInboxView({ admitting: claimed }),
     })
     const view = render(<h.ChatView {...h.props} />)
-    const flow = () => [...view.container.querySelectorAll<HTMLElement>(
-      '[data-submission-echo], [data-chat-flow-kind="steering"], [data-chat-flow-kind="user"], '
-      + '[data-chat-flow-kind="turn-process"], [data-chat-running]',
-    )].map(element => element.hasAttribute('data-chat-running') ? 'status'
-      : element.matches('[data-chat-flow-kind="turn-process"]') ? 'title'
-        : String(inputs.find(input => element.textContent?.includes(input.text))?.requestId)
-          + (element.hasAttribute('data-submission-echo') ? '*' : ''))
-    const durableSteering = (seq: number, item: typeof steers[number]) => ({
-      ...steering(seq, item.text, 1), source: { kind: 'user' as const, rpcId: item.requestId },
+    const flow = () => readClaimedFlow(view.container, claimed)
+    const durableSteering = (seq: number, item: typeof claimed[number]) => ({
+      ...steering(seq, item.content[0]!.text, 1), source: item.source,
     })
-    expect(flow()).toEqual(['s1*', 's2*', 'next*', 'title', 'status'])
-    // The claim logs both steering rows before its prompt. The remaining echoes
-    // follow the running Turn's empty control, which has no height; the
-    // stylesheet keeps them at the input gap (turn-tail-spacing spec).
-    act(() => { h.setChat({ nodes: [durableSteering(2, steers[0]!)] }) })
-    expect(flow()).toEqual(['s1', 'title', 's2*', 'next*', 'status'])
-    act(() => { h.setChat({ nodes: [durableSteering(2, steers[0]!), durableSteering(3, steers[1]!)] }) })
-    expect(flow()).toEqual(['s1', 's2', 'title', 'next*', 'status'])
+    expect(flow()).toEqual(['s1', 's2', 'next', 'title', 'status'])
+    act(() => {
+      h.setSession({ inbox: testInboxView({ admitting: claimed.slice(1) }) })
+      h.setChat({ nodes: [durableSteering(2, claimed[0]!)] })
+    })
+    expect(flow()).toEqual(['s1', 'title', 's2', 'next', 'status'])
+    act(() => {
+      h.setSession({ inbox: testInboxView({ admitting: claimed.slice(2) }) })
+      h.setChat({ nodes: [durableSteering(2, claimed[0]!), durableSteering(3, claimed[1]!)] })
+    })
+    expect(flow()).toEqual(['s1', 's2', 'title', 'next', 'status'])
     const prompt: UserMessageNode & { turn: number } = {
-      ...user(4, next.text), turn: 1, source: { kind: 'user', rpcId: next.requestId },
+      ...user(4, claimed[2]!.content[0]!.text), turn: 1, source: claimed[2]!.source,
     }
     act(() => {
-      h.setChat({ nodes: [durableSteering(2, steers[0]!), durableSteering(3, steers[1]!), prompt] })
+      h.setSession({ inbox: EMPTY_INBOX_DISPLAY })
+      h.setChat({ nodes: [durableSteering(2, claimed[0]!), durableSteering(3, claimed[1]!), prompt] })
     })
     expect(flow()).toEqual(['s1', 's2', 'next', 'title', 'status'])
   })
 
-  it('leaves an opening echo below an empty historical Turn title', () => {
+  it('leaves a claimed opening message below an empty historical Turn title', () => {
     const h = makeHarness({ turnTimings: new Map([[1, { startTime: 1_000 }]]), turnEnds: new Map([[1, 2]]) }, {
-      pendingSubmissions: [{ requestId: 'opening' as never, placement: 'transcript',
-        time: 3_000, text: 'next input', attachments: [] }],
+      inbox: testInboxView({ admitting: [{
+        id: 'opening' as never, role: 'user', source: { kind: 'user', rpcId: 'opening' as never },
+        content: [{ type: 'text', text: 'next input' }],
+      }] }),
     })
     const view = render(<h.ChatView {...h.props} />)
     const title = view.container.querySelector('[data-chat-flow-kind="turn-process"]')!
-    const echo = view.getByText('next input').closest('[data-submission-echo]')!
-    expect(title.compareDocumentPosition(echo) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const bubble = view.getByText('next input')
+    expect(title.compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
   it('does not pull the reader back to the tail when a local steer becomes Host-pending', () => {
@@ -2192,107 +2749,36 @@ describe('ChatView', () => {
     const view = render(<h.ChatView {...h.props} />)
     const scroller = view.container.querySelector('[data-chat-flow]')!.parentElement!
     installScrollMetrics(scroller, 1_000, 300)
-    act(() => { h.setSession({ pendingSubmissions: [{
+    const localSteer: PendingSubmission = {
       requestId: 'req-steer' as never, placement: 'steering', time: 5_000, text: 'continue here', attachments: [],
-    }] }) })
+    }
+    act(() => { h.setSession({ inbox: testInboxView({
+      steering: [localSteer],
+      latestLocalChat: { requestId: localSteer.requestId, steers: true },
+    }) }) })
     expect(scroller.scrollTop).toBe(700)
     readerScroll(scroller, 100)
 
-    act(() => { h.setSession({ testInbox: { 'next-turn': [], 'next-step': [{
-      id: 'steer-occurrence' as never, role: 'user', source: { kind: 'user', rpcId: 'req-steer' as never },
-      content: [{ type: 'text', text: 'continue here' }],
-    }] } }) })
+    act(() => { h.setSession({ inbox: testInboxView({
+      steering: [localSteer],
+      latestLocalChat: { requestId: localSteer.requestId, steers: true },
+      steeringId: 'req-steer',
+    }) }) })
     expect(view.getAllByText('continue here')).toHaveLength(1)
     expect(scroller.scrollTop).toBe(100)
     expect(view.getByLabelText('回到底部')).toBeTruthy()
   })
 
-  it.each(['compact', 'standard', 'detailed'] as const)(
-    'hides an admitted local steer while its Inbox claim projection is delayed (%s)', (mode) => {
-      const pending: InboxState['next-step'] = ['first', 'second'].map(text => ({
-        id: text as never, role: 'user', source: { kind: 'user', rpcId: text as never },
-        content: [{ type: 'text', text: `steer ${text}` }],
-      }))
-      const submissions: SessionSnapshot['pendingSubmissions'] = ['first', 'second'].map(text => ({
-        requestId: text as never, placement: 'steering', time: 5_000,
-        text: `steer ${text}`, attachments: [],
-      }))
-      const h = makeHarness({ nodes: [assistant(1, 'working')] }, {
-        running: true, pendingSubmissions: submissions,
-        testInbox: { 'next-turn': [], 'next-step': pending },
-      })
-      h.setTranscriptView(mode)
-      const view = render(<h.ChatView {...h.props} />)
-      const second = view.getByText('steer second').closest('[data-submission-echo]')
-      expect(view.getAllByText('steer first')).toHaveLength(1)
-
-      act(() => { h.setChat({ nodes: [assistant(1, 'working'), {
-        ...steering(2, 'steer first', 1), source: pending[0]!.source,
-      }] }) })
-      expect(view.getAllByText('steer first')).toHaveLength(1)
-      expect(view.getByText('steer first').closest('[data-pending-steering]')).toBeNull()
-      expect(view.getByText('steer second').closest('[data-submission-echo]')).toBe(second)
-
-      act(() => { h.setSession({ testInbox: { 'next-turn': [], 'next-step': [pending[1]!] } }) })
-      act(() => { h.setSession({ pendingSubmissions: [submissions[1]!] }) })
-      expect(view.getAllByText('steer first')).toHaveLength(1)
-      expect(view.getByText('steer second').closest('[data-submission-echo]')).toBe(second)
-    },
-  )
-
-  it('retains the same local steer bubble through Host acceptance and claim until its durable node arrives', () => {
-    const h = makeHarness(
-      { nodes: [assistant(1, 'working')] },
-      {
-        running: true,
-        pendingSubmissions: [{
-          requestId: 'req-steer' as never,
-          placement: 'steering',
-          time: 5_500,
-          text: '带图纠偏',
-          attachments: [{
-            type: 'image', value: { previewUrl: 'blob:steer-preview', name: 'steer.png' },
-          }],
-        }],
-      },
-    )
-    const view = render(<h.ChatView {...h.props} />)
-    const local = view.getByText('带图纠偏').closest('[data-submission-echo]')
-    expect(local?.hasAttribute('data-pending-steering')).toBe(true)
-
-    act(() => {
-      h.setSession({
-        testInbox: { 'next-turn': [], 'next-step': [{
-          id: 'steer-occurrence' as never,
-          content: [{ type: 'text', text: '带图纠偏' }],
-
-          role: 'user', source: { kind: 'user', rpcId: 'req-steer' as never },
-        }] },
-      })
-    })
-    expect(view.getAllByText('带图纠偏')).toHaveLength(1)
-    expect(view.container.querySelector('[data-submission-echo]')).toBe(local)
-    expect(view.container.querySelectorAll('[data-pending-steering]')).toHaveLength(1)
-
-    act(() => { h.setSession({ testInbox: { 'next-turn': [], 'next-step': [] } }) })
-    expect(view.container.querySelector('[data-submission-echo]')).toBe(local)
-    expect(view.getAllByText('带图纠偏')).toHaveLength(1)
-
-    act(() => { h.setChat({ nodes: [assistant(1, 'working'), {
-      ...steering(2, '带图纠偏', 1), source: { kind: 'user', rpcId: 'req-steer' as never },
-    }] }) })
-    expect(view.getAllByText('带图纠偏')).toHaveLength(1)
-    expect(view.container.querySelector('[data-submission-echo]')).toBeNull()
-    act(() => { h.setSession({ pendingSubmissions: [] }) })
-    expect(view.getAllByText('带图纠偏')).toHaveLength(1)
-  })
-
   it('keeps Host Inbox order across local and other-client steering without remounting the local echo', () => {
+    const localEcho: PendingSubmission = {
+      requestId: 'local-steer' as never, placement: 'steering', time: 5_000, text: 'local A', attachments: [],
+    }
     const h = makeHarness({ nodes: [assistant(1, 'working')] }, {
       running: true,
-      pendingSubmissions: [{
-        requestId: 'local-steer' as never, placement: 'steering', time: 5_000, text: 'local A', attachments: [],
-      }],
+      inbox: testInboxView({
+        steering: [localEcho],
+        latestLocalChat: { requestId: localEcho.requestId, steers: true },
+      }),
     })
     const view = render(<h.ChatView {...h.props} />)
     const local = view.getByText('local A').closest('[data-submission-echo]')
@@ -2306,17 +2792,17 @@ describe('ChatView', () => {
       source: { kind: 'user' as const, rpcId: 'remote-steer' as never },
       content: [{ type: 'text' as const, text: 'remote B' }],
     }
-    act(() => { h.setSession({ testInbox: { 'next-turn': [], 'next-step': [first, second] } }) })
+    act(() => { h.setSession({ inbox: testInboxView({ steering: [localEcho, second], steeringId: 'remote-steer' }) }) })
     const pendingText = () => [...view.container.querySelectorAll('[data-pending-steering]')]
       .map(element => element.textContent)
     expect(pendingText()).toEqual([expect.stringContaining('local A'), expect.stringContaining('remote B')])
     expect(view.getByText('local A').closest('[data-submission-echo]')).toBe(local)
 
-    act(() => { h.setSession({ testInbox: { 'next-turn': [], 'next-step': [second, first] } }) })
+    act(() => { h.setSession({ inbox: testInboxView({ steering: [second, localEcho], steeringId: 'local-steer' }) }) })
     expect(pendingText()).toEqual([expect.stringContaining('remote B'), expect.stringContaining('local A')])
     expect(view.getByText('local A').closest('[data-submission-echo]')).toBe(local)
 
-    act(() => { h.setSession({ pendingSubmissions: [] }) })
+    act(() => { h.setSession({ inbox: testInboxView({ steering: [second, first], steeringId: 'local-steer' }) }) })
     expect(view.container.querySelector('[data-submission-echo]')).toBeNull()
     expect(pendingText()).toEqual([expect.stringContaining('remote B'), expect.stringContaining('local A')])
   })
@@ -2326,24 +2812,25 @@ describe('ChatView', () => {
       { nodes: [assistant(1, 'working')] },
       {
         running: true,
-        pendingSubmissions: [
-          {
+        inbox: testInboxView({
+          queue: [{
             requestId: 'req-q' as never, placement: 'queued',
             time: 6_000, text: '排队中', attachments: [],
-          },
-        ],
+          }],
+        }),
       },
     )
     const view = render(<h.ChatView {...h.props} />)
     expect(view.queryByText('排队中')).toBeNull()
     act(() => {
       h.setSession({
-        testInbox: { 'next-step': [], 'next-turn': [{
-          id: 'q-occurrence' as never,
-          content: [{ type: 'text' as const, text: '排队中' }],
-
-          role: 'user', source: { kind: 'user', rpcId: 'req-q' as never },
-        }] },
+        inbox: testInboxView({
+          queue: [{
+            id: 'q-occurrence' as never,
+            content: [{ type: 'text' as const, text: '排队中' }],
+            role: 'user', source: { kind: 'user', rpcId: 'req-q' as never },
+          }],
+        }),
       })
     })
     // The queued occurrence and its local predecessor both belong to the
@@ -2355,18 +2842,20 @@ describe('ChatView', () => {
     const h = makeHarness(
       { nodes: [] },
       {
-        pendingSubmissions: [{
-          requestId: 'req-img' as never,
-          placement: 'transcript',
-          time: 7_000,
-          text: '',
-          attachments: [
-            {
-              type: 'image', value: { previewUrl: 'blob:echo-a', name: 'a.png', width: 4, height: 3 },
-            },
-            { type: 'image', value: { previewUrl: 'blob:echo-b' } },
-          ],
-        }],
+        inbox: testInboxView({
+          steering: [{
+            requestId: 'req-img' as never,
+            placement: 'steering',
+            time: 7_000,
+            text: '',
+            attachments: [
+              {
+                type: 'image', value: { previewUrl: 'blob:echo-a', name: 'a.png', width: 4, height: 3 },
+              },
+              { type: 'image', value: { previewUrl: 'blob:echo-b' } },
+            ],
+          }],
+        }),
       },
     )
     h.setImageRenderer(({ images, compact }) => (
@@ -2392,20 +2881,22 @@ describe('ChatView', () => {
     const h = makeHarness(
       { nodes: [] },
       {
-        pendingSubmissions: [{
-          requestId: 'req-mixed' as never,
-          placement: 'transcript',
-          time: 7_500,
-          text: '',
-          attachments: [
-            { type: 'image', value: { previewUrl: 'blob:first', name: 'first.png' } },
-            {
-              type: 'file',
-              value: { attachmentId: 'file-1' as never, name: 'notes.txt', bytes: 23 },
-            },
-            { type: 'image', value: { previewUrl: 'blob:last', name: 'last.png' } },
-          ],
-        }],
+        inbox: testInboxView({
+          steering: [{
+            requestId: 'req-mixed' as never,
+            placement: 'steering',
+            time: 7_500,
+            text: '',
+            attachments: [
+              { type: 'image', value: { previewUrl: 'blob:first', name: 'first.png' } },
+              {
+                type: 'file',
+                value: { attachmentId: 'file-1' as never, name: 'notes.txt', bytes: 23 },
+              },
+              { type: 'image', value: { previewUrl: 'blob:last', name: 'last.png' } },
+            ],
+          }],
+        }),
       },
     )
     h.setImageRenderer(({ images, compact }) => {
@@ -2441,7 +2932,7 @@ describe('ChatView', () => {
     } as const satisfies ConversationNode
     const h = makeHarness({ nodes: [user(1, 'try'), retryNode] }, { running: true })
     const view = render(<h.ChatView {...h.props} />)
-    const disclosure = view.container.querySelector('details') as HTMLDetailsElement
+    const disclosure = view.container.querySelector('[data-retry-row]') as HTMLElement
     expect(disclosure.dataset.active).toBe('true')
     expect(within(disclosure).getByRole('status').textContent).toBe('正在重试模型请求（1/2） · 1s')
 
@@ -2449,7 +2940,7 @@ describe('ChatView', () => {
       h.setChat({ nodes: [user(1, 'try'), nextRetry] })
     })
     expect(within(disclosure).getAllByRole('status')).toHaveLength(1)
-    expect(view.container.querySelector('details')).toBe(disclosure)
+    expect(view.container.querySelector('[data-retry-row]')).toBe(disclosure)
     expect(within(disclosure).getByRole('status').textContent).toBe('正在重试模型请求（2/2） · 1s')
 
     act(() => {
@@ -2470,12 +2961,12 @@ describe('ChatView', () => {
       h.setChat({ nodes: [user(1, 'try'), { ...retry(6), retryState: 'cancelled' }] })
       h.setSession({ running: true })
     })
-    const cancelledDisclosure = view.container.querySelector('details') as HTMLDetailsElement
+    const cancelledDisclosure = view.container.querySelector('[data-retry-row]') as HTMLElement
     expect(cancelledDisclosure.dataset.active).toBeUndefined()
     expect(within(cancelledDisclosure).getByRole('status').textContent).toContain('重试已取消')
   })
 
-  it('renders every terminal failure inline with neutral quota copy and no transient notice', () => {
+  it('renders every terminal failure inline with its next step and no transient notice', () => {
     const h = makeHarness({ nodes: [
       user(1, 'try'), turnError(2, 'AUTH'), turnError(3), turnError(4, 'QUOTA'), turnError(5, 'ACCOUNT_QUOTA'),
       turnError(6, 'INTERRUPTED'),
@@ -2483,10 +2974,10 @@ describe('ChatView', () => {
     const view = render(<h.ChatView {...h.props} />)
     const statuses = view.getAllByRole('status')
     expect(statuses.map(status => status.textContent)).toEqual([
-      '本轮运行失败API 密钥无效AUTH',
-      '本轮运行失败plugin exploded',
-      '本轮运行失败当前请求的额度已用尽QUOTA',
-      '本轮运行失败当前请求的额度已用尽ACCOUNT_QUOTA',
+      '本轮运行失败API 密钥无效或没有权限，请在「设置 → 模型」中检查密钥和 API 地址',
+      '本轮运行失败DeepSeek Harness 内部出错，请重新发送；多次出现时，请反馈并附上详情详情plugin exploded',
+      '本轮运行失败API 余额或额度已用完，请到模型服务商处充值，或改选其他模型',
+      '本轮运行失败DeepSeek 账号没有可用余额，请充值后重新发送，或改选其他模型',
       '任务已停止DSH 进程在本轮完成前退出（例如被强制结束、崩溃或关闭超时），重新启动后本轮已中止。未完成的工具调用结果未知。',
     ])
     // The transient notice is the frame-wide host's job; the failure row keeps
@@ -2494,6 +2985,21 @@ describe('ChatView', () => {
     expect(view.queryByRole('alert')).toBeNull()
     expect(view.queryByRole('dialog')).toBeNull()
     expect(view.queryByRole('button', { name: '去充值' })).toBeNull()
+  })
+
+  it('folds the failure code and recorded diagnostic until the user opens the details', () => {
+    const h = makeHarness({ nodes: [user(1, 'try'), turnError(3, 'SERVER')] })
+    const view = render(<h.ChatView {...h.props} />)
+    const toggle = view.getByRole('button', { name: '详情' })
+    const diagnostic = view.getByText('plugin exploded')
+    expect(diagnostic.textContent).toBe('SERVERplugin exploded')
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(diagnostic.hidden).toBe(true)
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(diagnostic.hidden).toBe(false)
+    fireEvent.click(toggle)
+    expect(diagnostic.hidden).toBe(true)
   })
 
   it('renders the max-tokens notice with localized guidance, distinct from turn errors', () => {
@@ -2514,13 +3020,31 @@ describe('ChatView', () => {
     expect(h.toolOwners.at(-1)?.inspectCall).toBeTypeOf('function')
   })
 
+  it('opens a retried request in the trajectory from the expanded retry row', () => {
+    const h = makeHarness({ nodes: [user(1, 'try'), { ...retry(2), retryState: 'started' }] })
+    const view = render(<h.ChatView {...h.props} />)
+    const row = view.container.querySelector('[data-retry-row] [data-disclosure-row]') as HTMLElement
+    fireEvent.click(row)
+    expect(view.getByRole('button', { name: '查看' }).closest('[data-inspect-scope]')).not.toBeNull()
+    fireEvent.click(view.getByRole('button', { name: '查看' }))
+    const node = retry(2)
+    expect(h.openView).toHaveBeenCalledWith('trajectory', { kind: 'request', turn: node.turn, step: node.step })
+  })
+
+  it('omits the retry row inspect action without an inspection target', () => {
+    const h = makeHarness({ nodes: [user(1, 'try'), { ...retry(2), retryState: 'started' }] })
+    const view = render(<h.ChatView {...h.props} inspectRequest={undefined} />)
+    fireEvent.click(view.container.querySelector('[data-retry-row] [data-disclosure-row]') as HTMLElement)
+    expect(view.queryByRole('button', { name: '查看' })).toBeNull()
+  })
+
   it('hands the trajectory callback to the Tool seat', () => {
     const h = makeHarness({
       nodes: [toolResult(3, 'a')],
     })
     render(<h.ChatView {...h.props} />)
     h.toolOwners[0]?.inspectCall?.('a')
-    expect(h.openView).toHaveBeenCalledWith('trajectory', 'a')
+    expect(h.openView).toHaveBeenCalledWith('trajectory', { kind: 'tool-call', callId: 'a' })
   })
 
   it('shows assistant IconActions only on the last content message of each turn', () => {
@@ -2681,7 +3205,7 @@ describe('ChatView', () => {
     expect(reasoning()).toBeNull()
   })
 
-  it('omits injected Context while folding and revealing the visible Turn process', () => {
+  it('folds injected Context with the visible Turn process and reveals it on expansion', () => {
     const h = makeHarness({
       nodes: [
         user(1, 'question'),
@@ -2694,18 +3218,13 @@ describe('ChatView', () => {
       turnTimings: new Map([[1, { startTime: 0, endTime: 6_000 }]]),
     })
     const view = render(<h.ChatView {...h.props} />)
-    const contextRow = view.container.querySelector<HTMLElement>('[data-chat-flow-kind="context"]')
     const members = [...view.container.querySelectorAll<HTMLElement>('[data-turn-process-member]')]
 
-    expect(members).toHaveLength(2)
-    expect(members.map(member => member.dataset.chatFlowKind)).toEqual(['assistant-step', 'tool-call'])
-    expect(contextRow).toBeNull()
-    expect(view.queryByText('runtime policy changed')).toBeNull()
-    expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found'])
-    fireEvent(members[1]!, new Event('beforematch'))
+    expect(members.map(member => member.dataset.chatFlowKind)).toEqual(['context', 'assistant-step', 'tool-call'])
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found', 'until-found'])
+    fireEvent(members[0]!, new Event('beforematch'))
     expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('true')
-    expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null])
-    expect(view.container.querySelector('[data-chat-flow-kind="context"]')).toBeNull()
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null, null])
   })
 
   it('omits the System prompt through Turn completion and process expansion', withClock(4_000, () => {
@@ -2716,7 +3235,7 @@ describe('ChatView', () => {
     }), builder)
     const h = makeHarness({ chat: initial }, { running: true })
     const view = render(<h.ChatView {...h.props} />)
-    expect(renderedFlowKinds(view.container)).toEqual(['user', 'turn-process'])
+    expect(renderedFlowKinds(view.container)).toEqual(['user', 'turn-process', 'context'])
     expect(turnProcessControl(view.container)).toBeNull()
     expect(runningContent(view.container)?.textContent).toMatch(/^深度求索中，用时 \d+秒 ···$/)
     expect(view.container.querySelector('[data-chat-flow-kind="system-prompt"]')).toBeNull()
@@ -2735,7 +3254,7 @@ describe('ChatView', () => {
       })
     })
     expect(renderedFlowKinds(view.container)).toEqual([
-      'user', 'turn-process', 'assistant-step',
+      'user', 'turn-process', 'context', 'assistant-step',
     ])
     expect(view.container.querySelector('[data-chat-flow-kind="system-prompt"]')).toBeNull()
 
@@ -2757,40 +3276,40 @@ describe('ChatView', () => {
     const toggle = turnProcessControl(view.container)!
     const members = [...view.container.querySelectorAll<HTMLElement>('[data-turn-process-member]')]
     expect(renderedFlowKinds(view.container)).toEqual([
-      'user', 'turn-process', 'assistant-step', 'assistant-step', 'turn-tail',
+      'user', 'turn-process', 'context', 'assistant-step', 'assistant-step', 'turn-tail',
     ])
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
     expect(view.container.querySelector('[data-chat-flow-kind="system-prompt"]')).toBeNull()
-    expect(members.map(member => member.dataset.chatFlowKind)).toEqual(['assistant-step'])
-    expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found'])
+    expect(members.map(member => member.dataset.chatFlowKind)).toEqual(['context', 'assistant-step'])
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found'])
 
     fireEvent.click(toggle)
     expect(renderedFlowKinds(view.container)).toEqual([
-      'user', 'turn-process', 'assistant-step', 'assistant-step', 'turn-tail',
+      'user', 'turn-process', 'context', 'assistant-step', 'assistant-step', 'turn-tail',
     ])
     expect(view.container.querySelector('[data-chat-flow-kind="system-prompt"]')).toBeNull()
-    expect(members.map(member => member.getAttribute('hidden'))).toEqual([null])
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null])
   }))
 
-  it('keeps the fallback title without a disclosure when only Context precedes the answer', () => {
+  it('folds Context behind the process disclosure when it is the only member before the answer', () => {
     const h = makeHarness({
       nodes: [user(1, 'question'), context(2, 'runtime policy', 1), assistant(3, 'final answer', 1, 1)],
       turnEnds: new Map([[1, 4]]),
     })
     const view = render(<h.ChatView {...h.props} />)
     const toggle = view.getByRole('button', { name: '已完成' }) as HTMLButtonElement
-    const contextRow = view.container.querySelector<HTMLElement>('[data-chat-flow-kind="context"]')
+    const members = [...view.container.querySelectorAll<HTMLElement>('[data-turn-process-member]')]
 
-    expect(toggle.disabled).toBe(true)
-    expect(toggle.getAttribute('aria-expanded')).toBeNull()
+    expect(toggle.disabled).toBe(false)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
     expect(toggle.getAttribute('data-turn-process-tool-calls')).toBe('0')
     expect(toggle.getAttribute('data-turn-process-messages')).toBe('0')
     expect(toggle.getAttribute('data-turn-process-subagents')).toBe('0')
-    expect(contextRow).toBeNull()
-    expect(view.container.querySelector('[data-turn-process-member]')).toBeNull()
-    expect(view.queryByText('runtime policy')).toBeNull()
+    expect(members.map(member => member.dataset.chatFlowKind)).toEqual(['context'])
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found'])
     fireEvent.click(toggle)
-    expect(view.container.querySelector('[data-chat-flow-kind="context"]')).toBeNull()
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual([null])
     expect(view.getByText('final answer').closest('[hidden]')).toBeNull()
   })
 
@@ -3093,8 +3612,9 @@ describe('ChatView', () => {
     { grouped: false, manualOpen: false }, { grouped: false, manualOpen: true },
     { grouped: true, manualOpen: false }, { grouped: true, manualOpen: true },
   ])('retains paged Turn visibility before and after loading its start (grouped=$grouped, open=$manualOpen)', ({ grouped, manualOpen }) => {
+    const loaded = [reasoningAssistant(2, 'loaded reasoning'), toolResult(3, 'partial'), assistant(4, 'loaded final answer', 1, 2)]
     const source = chatSnapshotFixture({
-      nodes: [reasoningAssistant(2, 'loaded reasoning'), toolResult(3, 'partial'), assistant(4, 'loaded final answer', 1, 2)],
+      nodes: loaded,
       turnEnds: new Map([[1, 5]]),
     })
     const ended = source.timeline.turns.get(1)
@@ -3147,7 +3667,7 @@ describe('ChatView', () => {
     let paged = ended
     act(() => {
       older = chatSnapshotFixture({
-        nodes: [reasoningAssistant(1, 'earlier loaded reasoning'), ...source.legacy.nodes],
+        nodes: [reasoningAssistant(1, 'earlier loaded reasoning'), ...loaded],
         turnEnds: new Map([[1, 5]]),
       }, source)
       const turn = older.timeline.turns.get(1)
@@ -3282,7 +3802,7 @@ describe('ChatView', () => {
     expect(complete.nodes).toBe(partial.nodes)
     expect(complete.locations.getTurn(1)).not.toBe(beforeKeys)
     expect(complete.order.map(key => complete.nodes.get(key)?.kind)).toEqual([
-      'user', 'turn-process', 'assistant-step', 'assistant-step', 'turn-tail',
+      'user', 'turn-process', 'context', 'assistant-step', 'assistant-step', 'turn-tail',
     ])
 
     act(() => {
@@ -3384,12 +3904,10 @@ describe('ChatView', () => {
   it('the settled footer shows usage only in Detailed mode', () => {
     const first: AssistantMessageNode = {
       kind: 'assistant', seq: 2, time: 2_000, turn: 1, step: 1, blocks: [{ kind: 'text', text: 'mid' }],
-      timing: { stepStartTime: 1_000, firstTokenTime: 2_200, completedTime: 5_200 },
       usage: { outputTokens: 40 },
     }
     const second: AssistantMessageNode = {
       kind: 'assistant', seq: 16, time: 16_000, turn: 1, step: 2, blocks: [{ kind: 'text', text: 'final' }],
-      timing: { stepStartTime: 10_000, firstTokenTime: 10_200, completedTime: 12_200 },
       usage: { outputTokens: 60 },
     }
     const h = makeHarness({
@@ -3445,7 +3963,6 @@ describe('ChatView', () => {
   it('withholds the usage-details trigger when turn usage is outside the window', () => {
     const settled: AssistantMessageNode = {
       kind: 'assistant', seq: 2, time: 2_000, turn: 1, step: 1, blocks: [{ kind: 'text', text: 'answer' }],
-      timing: { stepStartTime: 1_000, firstTokenTime: 2_200, completedTime: 5_200 },
       usage: { outputTokens: 40 },
     }
     const h = makeHarness({
@@ -3463,7 +3980,6 @@ describe('ChatView', () => {
   it('withholds ttft and throughput while the turn is still running', () => {
     const settled: AssistantMessageNode = {
       kind: 'assistant', seq: 2, time: 2_000, turn: 1, step: 1, blocks: [{ kind: 'text', text: 'answer' }],
-      timing: { stepStartTime: 1_000, firstTokenTime: 1_500, completedTime: 2_000 },
       usage: { outputTokens: 10 },
     }
     const h = makeHarness({
@@ -3520,7 +4036,64 @@ describe('ChatView', () => {
     expect(h.forkAt.mock.calls).toEqual([[3]])
   })
 
-  it('disables fork when the indexed Turn has a later steering Node', () => {
+  it('separates inherited history from the forked Session\'s own messages', () => {
+    const base = chatSnapshotFixture({ nodes: [user(1, 'inherited question'), user(3, 'own question')] })
+    const divider: ChatNode<'inherited-history'> = {
+      key: 'fixture:inherited-history', id: 'inherited-history', target: 'chat', kind: 'inherited-history',
+      anchorSeq: 2, visibility: 'visible', location: { kind: 'session' }, data: {},
+    }
+    const chat = new ChatSnapshotBuilder().replace({ nodes: [...base.nodes.values(), divider], timeline: base.timeline })
+    const h = makeHarness({}, {}, chat)
+    const view = render(<h.ChatView {...h.props} />)
+    const separator = view.getByRole('separator', { name: '以上为继承的历史消息' })
+    const inherited = view.getByText('inherited question')
+    const own = view.getByText('own question')
+    expect(inherited.compareDocumentPosition(separator) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(separator.compareDocumentPosition(own) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(separator.querySelector('[data-icon="dsw-icon-branch-outline-regular"]')).not.toBeNull()
+  })
+
+  it('draws no divider in a rewind child, whose inherited history is its own', () => {
+    const base = chatSnapshotFixture({ nodes: [user(1, 'inherited question'), user(3, 'own question')] })
+    const divider: ChatNode<'inherited-history'> = {
+      key: 'fixture:inherited-history', id: 'inherited-history', target: 'chat', kind: 'inherited-history',
+      anchorSeq: 2, visibility: 'visible', location: { kind: 'session' }, data: {},
+    }
+    const chat = new ChatSnapshotBuilder().replace({ nodes: [...base.nodes.values(), divider], timeline: base.timeline })
+    const h = makeHarness({}, {}, chat, { [SID]: { id: SID, origin: 'rewind', parentId: 'source' as SessionId } as SessionListState['byId'][SessionId] })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(view.queryByRole('separator', { name: '以上为继承的历史消息' })).toBeNull()
+    view.getByText('inherited question')
+    view.getByText('own question')
+  })
+
+  it('requests no older pages and keeps the whole-log outline out of the rail while inherited history is folded', async () => {
+    const base = chatSnapshotFixture({
+      nodes: [userInTurn(6, 'own question', 3), assistant(7, 'own answer', 3),
+        userInTurn(9, 'own follow-up', 4), assistant(10, 'own second answer', 4)],
+      turnEnds: new Map([[3, 7], [4, 10]]),
+    })
+    const divider: ChatNode<'inherited-history'> = {
+      key: 'fixture:inherited-history', id: 'inherited-history', target: 'chat', kind: 'inherited-history',
+      anchorSeq: 5, visibility: 'visible', location: { kind: 'session' }, data: {},
+    }
+    const chat = new ChatSnapshotBuilder().replace({ nodes: [divider, ...base.nodes.values()], timeline: base.timeline })
+    const h = makeHarness({}, { hasMore: true }, chat)
+    h.setOutline([{ turn: 1, seq: 1, prompt: 'inherited question', response: 'inherited answer' }])
+    h.setInheritedHistoryFolded(true)
+    const view = render(<h.ChatView {...h.props} />)
+    expect(view.queryByRole('button', { name: '加载更早' })).toBeNull()
+    const rail = within(await view.findByRole('navigation', { name: '轮次导航' }))
+    rail.getByRole('button', { name: '跳转到第 3 轮' })
+    expect(rail.queryByRole('button', { name: '加载并跳转到第 1 轮' })).toBeNull()
+
+    act(() => { h.setInheritedHistoryFolded(false) })
+    view.getByRole('button', { name: '加载更早' })
+    await waitFor(() => { rail.getByRole('button', { name: '加载并跳转到第 1 轮' }) })
+    expect(h.loadOlder).not.toHaveBeenCalled()
+  })
+
+  it('keeps fork enabled at the Turn end when the indexed Turn has a later steering Node', () => {
     const base = chatSnapshotFixture({
       nodes: [user(1, 'question'), assistant(2, 'answer')],
       turnEnds: new Map([[1, 4]]),
@@ -3538,6 +4111,20 @@ describe('ChatView', () => {
     expect(view.getByText('change direction')).toBeTruthy()
     expect(chat.locations.getTurn(1)).toContain(later.key)
     const branch = view.getByRole('button', { name: '在新对话中分支' })
+    expect(branch.getAttribute('aria-disabled')).toBeNull()
+    fireEvent.click(branch)
+    expect(h.forkAt.mock.calls).toEqual([[4]])
+  })
+
+  it('disables fork and reveals the unavailable reason on an interrupted Turn', () => {
+    const chat = chatSnapshotFixture({
+      nodes: [user(1, 'question'), assistant(2, 'answer')],
+      turnEnds: new Map([[1, 4]]),
+      turnEndReasons: new Map([[1, { kind: 'interrupted' }]]),
+    })
+    const h = makeHarness({}, {}, chat)
+    const view = render(<h.ChatView {...h.props} />)
+    const branch = view.getByRole('button', { name: '在新对话中分支' })
     expect(branch.getAttribute('aria-disabled')).toBe('true')
     fireEvent.pointerDown(branch, { pointerType: 'touch' })
     fireEvent.click(branch)
@@ -3548,7 +4135,42 @@ describe('ChatView', () => {
     expect(view.queryByRole('tooltip', { hidden: true })).toBeNull()
   })
 
-  it('keeps final content actions but disables branch when Tool and interrupted Think follow it', () => {
+  it('offers user-message actions to each durable user message with its id, and none to steering or synthetic rows', () => {
+    const base = chatSnapshotFixture({
+      nodes: [user(1, 'question'), assistant(2, 'answer')],
+      turnTimings: new Map([[1, { startTime: 0 }]]),
+      turnEnds: new Map([[1, 4]]),
+    })
+    const turn = base.timeline.turns.get(1)!
+    const messageId = brandString<MessageId>('m1')
+    const prompt: ChatNode<'user'> = {
+      key: 'fixture:user:1', id: '1', target: 'chat', kind: 'user',
+      anchorSeq: 1, visibility: 'visible', location: { kind: 'turn', turn }, data: { ...user(1, 'question'), messageId },
+    }
+    const mid: ChatNode<'steering'> = {
+      key: 'fixture:steering:3', id: '3', target: 'chat', kind: 'steering',
+      anchorSeq: 3, visibility: 'visible', location: { kind: 'turn', turn }, data: steering(3, 'change direction', 1),
+    }
+    const chat = new ChatSnapshotBuilder().replace({
+      nodes: [prompt, ...[...base.nodes.values()].filter(node => node.kind !== 'user'), mid], timeline: base.timeline,
+    })
+    const h = makeHarness({}, {}, chat)
+    const view = render(<h.ChatView {...h.props} />)
+    // The durable prompt offers the actions; the steering message does not.
+    expect(view.container.querySelectorAll('[data-user-action-probe]')).toHaveLength(1)
+    expect(h.userActionOwners).toEqual([{ messageId }])
+    view.unmount()
+    // A synthetic projection carries no messageId, so it addresses no durable message and offers no actions.
+    const synthetic = new ChatSnapshotBuilder().replace({
+      nodes: [{ ...prompt, data: user(1, 'question') }, mid], timeline: base.timeline,
+    })
+    const none = makeHarness({}, {}, synthetic)
+    const syntheticView = render(<none.ChatView {...none.props} />)
+    expect(syntheticView.container.querySelectorAll('[data-user-action-probe]')).toHaveLength(0)
+    expect(none.userActionOwners).toEqual([])
+  })
+
+  it('keeps final content actions and branches at the Turn end when Tool and interrupted Think follow it', () => {
     const interruptedThink: AssistantMessageNode = {
       kind: 'assistant', seq: 4.1, time: 4_100, turn: 1, step: 2,
       blocks: [{ kind: 'reasoning', text: 'bad path' }], interrupted: true,
@@ -3561,9 +4183,9 @@ describe('ChatView', () => {
     expect(view.getAllByRole('button', { name: '复制' })).toHaveLength(2)
     const buttons = view.getAllByRole('button', { name: '在新对话中分支' })
     expect(buttons).toHaveLength(1)
-    expect(buttons[0]!.getAttribute('aria-disabled')).toBe('true')
+    expect(buttons[0]!.getAttribute('aria-disabled')).toBeNull()
     fireEvent.click(buttons[0]!)
-    expect(h.forkAt).not.toHaveBeenCalled()
+    expect(h.forkAt.mock.calls).toEqual([[5]])
   })
 
   it('omits the Turn Tail branch action when the Session access snapshot excludes session/fork', () => {
@@ -3613,6 +4235,14 @@ describe('ChatView', () => {
     })
     expect(view.getByText('已停止')).toBeTruthy()
     expect(view.container.querySelectorAll('h1')).toHaveLength(2)
+  })
+
+  it('hands each final-language fence to the Chat fence slot', () => {
+    const markdown = '```TS\nconst a = 1\n```'
+    const h = makeHarness({ nodes: [user(1, markdown), assistant(2, markdown)] })
+    render(<h.ChatView {...h.props} />)
+    expect(h.fenceCalls).toContainEqual({ owner: { lang: 'ts', code: 'const a = 1', streaming: false }, entryKey: 'ts' })
+    expect(document.querySelector('.md-code-block pre')?.textContent).toBe('const a = 1')
   })
 
   it('streaming partial frames update the tail without replacing a sibling Tool row', () => {
@@ -3736,12 +4366,11 @@ describe('ChatView', () => {
     expect(content.closest('[aria-live]')).toBeNull()
     expect(view.container.querySelector('[data-chat-flow-kind="assistant-step"]')).toBeNull()
     act(() => {
-      h.setSession({ testInbox: { 'next-turn': [], 'next-step': [{
+      h.setSession({ inbox: testInboxView({ steering: [{
         id: 'steering-occurrence' as never,
         content: [{ type: 'text', text: 'also' }],
-
         role: 'user', source: { kind: 'user' },
-      }] } })
+      }] }) })
     })
     expect(content.textContent).toMatch(/^深度求索中，用时 \d+分\d+秒 ···$/)
     const beforeTick = content.textContent
@@ -3751,7 +4380,7 @@ describe('ChatView', () => {
     expect(view.getByRole('status')).toBe(status)
     expect(status.textContent).toBe('深度求索中')
     act(() => {
-      h.setSession({ testInbox: { 'next-turn': [], 'next-step': [] } })
+      h.setSession({ inbox: EMPTY_INBOX_DISPLAY })
       h.setChat({ nodes: [trigger, { ...steering(2, 'also', 1), time: 128_000 }] })
     })
     expect(runningContent(view.container)).toBe(content)
@@ -3824,7 +4453,7 @@ describe('ChatView', () => {
     owner.openFile('src/a.ts')
     expect(h.openFile).toHaveBeenCalledWith('src/a.ts')
     owner.inspectCall?.('a')
-    expect(h.openView).toHaveBeenCalledWith('trajectory', 'a')
+    expect(h.openView).toHaveBeenCalledWith('trajectory', { kind: 'tool-call', callId: 'a' })
   })
 
   it('shows a Host open refusal with the reason and retries the same path', async () => {
@@ -3916,7 +4545,7 @@ describe('ChatView', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('prepend preserves a semantic row; a trailing user node force-scrolls', () => {
+  it('prepend preserves a semantic row; a trailing user node force-scrolls', async () => {
     const h = makeHarness(
       { nodes: [user(5, 'later'), assistant(6, 'a')] },
       { hasMore: true },
@@ -3932,13 +4561,15 @@ describe('ChatView', () => {
       () => ({ top: anchoredTop, bottom: anchoredTop + 40 } as DOMRect),
     )
     readerScroll(scroller, 80)
-    // Arm the paging anchor, then deliver an older page (head seq decreases).
     fireEvent.click(view.getByText('加载更早'))
-    Object.defineProperty(scroller, 'scrollHeight', { value: 1600, writable: true })
-    anchoredTop = 700
-    act(() => {
+    await historyFrame()
+    act(() => { h.prepareOlder(() => {
+      Object.defineProperty(scroller, 'scrollHeight', { value: 1600, writable: true })
+      anchoredTop = 700
       h.setChat({ nodes: [user(1, 'old'), assistant(2, 'b'), user(5, 'later'), assistant(6, 'a')] })
-    })
+    }) })
+    await historyFrame()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
     expect(scroller.scrollTop).toBe(680) // reader offset 80 + the anchored row's 600px shift
     // A new trailing user bubble (own words) force-scrolls to the bottom.
     act(() => {
@@ -3949,7 +4580,75 @@ describe('ChatView', () => {
     expect(scroller.scrollTop).toBe(1200)
   })
 
-  it('back-to-bottom cancels an in-flight paging anchor', () => {
+  it('restores a one-shot prepend landing after immediate remount before scroll delivery', async () => {
+    const host = document.createElement('div')
+    host.dataset.conversationScroll = ''
+    document.body.append(host)
+    let paged = false
+    Object.defineProperties(host, {
+      clientHeight: { value: 200 },
+      scrollHeight: { get: () => paged ? 1200 : 200 },
+    })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return new DOMRect(0, 0, 500, 200)
+      const offset = this.dataset.chatAnchorKey === 'fixture:user:5' ? 20 + (paged ? 200 : 0) : 0
+      return new DOMRect(0, offset - host.scrollTop, 500, 40)
+    })
+    try {
+      const h = makeHarness({ nodes: [user(5, 'retained prompt'), assistant(6, 'answer')] }, { hasMore: true })
+      const view = render(<h.ChatView {...h.props} />, { container: host })
+      expect(host.scrollTop).toBe(0)
+      expect(h.chatScroll.read()).toBeNull()
+      fireEvent.click(view.getByRole('button', { name: '加载更早' }))
+      await historyFrame()
+      act(() => { h.prepareOlder(() => {
+        paged = true
+        h.setChat({ nodes: [user(1, 'earlier'), assistant(2, 'old answer'), user(5, 'retained prompt'), assistant(6, 'answer')] })
+      }) })
+      await historyFrame()
+      expect(host.scrollTop).toBe(200)
+      // A navigation can remove the view before the browser delivers the scroll caused by compensation.
+      view.rerender(<div />)
+      host.scrollTop = 0
+      view.rerender(<h.ChatView {...h.props} />)
+      expect(host.scrollTop).toBe(200)
+      expect(h.chatScroll.read()).toMatchObject({ anchorKey: 'fixture:user:5', anchorTop: 20, scrollTop: 200 })
+    } finally {
+      host.remove()
+    }
+  })
+
+  it('settles a top prepend with unchanged node order before a later unrelated append', async () => {
+    const h = makeHarness({ nodes: [user(5, 'retained'), assistant(6, 'answer')] }, { hasMore: true })
+    h.chatScroll.save({ anchorKey: 'fixture:user:5', anchorTop: 0, scrollTop: 0 })
+    vi.spyOn(ChatViewport.prototype, 'confirmHistoryStart').mockReturnValue(true)
+    const begin = vi.spyOn(ChatViewport.prototype, 'beginHistoryPrepend')
+    const view = render(<h.ChatView {...h.props} />)
+    const scroller = view.container.querySelector('[data-chat-flow]')!.parentElement as HTMLDivElement
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: 1500 },
+      clientHeight: { configurable: true, value: 200 },
+    })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === scroller) return new DOMRect(0, 0, 500, 200)
+      const offset = this.dataset.chatAnchorKey === 'fixture:user:5' ? 0 : 400
+      return new DOMRect(0, offset - scroller.scrollTop, 500, 40)
+    })
+    readerScroll(scroller, 300)
+    await historyFrame()
+    readerScroll(scroller, 0)
+    act(() => { h.prepareOlder(() => { h.setSession({ hasMore: false }) }) })
+    await historyFrame()
+    expect(begin).toHaveBeenCalledOnce()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
+    readerScroll(scroller, 300)
+    const write = vi.spyOn(scroller, 'scrollTop', 'set')
+    act(() => { h.setChat({ nodes: [user(5, 'retained'), assistant(6, 'answer'), assistant(7, 'later reply')] }) })
+    expect(scroller.scrollTop).toBe(300)
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('back-to-bottom cancels pending history consumption without reviving it when the page arrives', async () => {
     const h = makeHarness({ nodes: [user(9, 'late')] }, { hasMore: true })
     const view = render(<h.ChatView {...h.props} />)
     const scroller = view.container.querySelector('[data-chat-flow]')!.parentElement as HTMLDivElement
@@ -3957,10 +4656,16 @@ describe('ChatView', () => {
     Object.defineProperty(scroller, 'clientHeight', { value: 200, writable: true })
     readerScroll(scroller, 50)
     fireEvent.click(view.getByText('加载更早'))
+    await historyFrame()
     fireEvent.click(view.getByLabelText('回到底部'))
-    Object.defineProperty(scroller, 'scrollHeight', { value: 1_300, writable: true })
-    act(() => { h.setChat({ nodes: [assistant(2, 'older'), user(9, 'late')] }) })
-    expect(scroller.scrollTop).toBe(1_100)
+    act(() => { h.prepareOlder(() => {
+      Object.defineProperty(scroller, 'scrollHeight', { value: 1_300, writable: true })
+      h.setChat({ nodes: [assistant(2, 'older'), user(9, 'late')] })
+    }) })
+    await historyFrame()
+    expect(h.consumeOlder).not.toHaveBeenCalled()
+    expect(scroller.scrollTop).toBe(600)
+    expect(view.queryByText('older')).toBeNull()
     expect(h.chatScroll.read()).toBeNull()
   })
 
@@ -4131,11 +4836,15 @@ describe('ChatView', () => {
 
     metrics.setHeight(1_135)
     act(() => {
+      const localEcho: PendingSubmission = {
+        requestId: 'req-follow' as never, placement: 'queued', time: 1, text: 'new prompt', attachments: [],
+      }
       h.setSession({
-        pendingSubmissions: [{
-          requestId: 'req-follow' as never, placement: 'transcript',
-          time: 5_000, text: 'new prompt', attachments: [],
-        }],
+        running: true,
+        inbox: testInboxView({
+          admitting: [localEcho],
+          latestLocalChat: { requestId: localEcho.requestId, steers: false },
+        }),
       })
     })
     expect(scroller.scrollTop).toBe(835)
@@ -4143,7 +4852,7 @@ describe('ChatView', () => {
     metrics.setHeight(1_200)
     act(() => {
       h.setChat({ nodes: [...nodes, user(3, 'new prompt'), assistant(4, 'reply')] })
-      h.setSession({ pendingSubmissions: [], running: true })
+      h.setSession({ inbox: EMPTY_INBOX_DISPLAY, running: true })
     })
     fireEvent(scroller, new Event('scrollend'))
     expect(scroller.scrollTop).toBe(900)
@@ -4358,6 +5067,31 @@ describe('ChatView', () => {
     }
   })
 
+  it('marks only the closest scrollport, for as long as it needs each mark', () => {
+    const outer = document.createElement('div')
+    const host = document.createElement('div')
+    for (const element of [outer, host]) element.setAttribute('data-conversation-scroll', '')
+    outer.append(host)
+    document.body.append(outer)
+    installScrollMetrics(host, 2000, 500)
+    const marks = (element: HTMLElement) => ['overscroll', 'scroll-anchor'].map(name => element.getAttribute(`data-conversation-${name}`))
+    try {
+      const h = makeHarness({ nodes: [user(1, 'q'), assistant(2, 'a')] })
+      const view = render(<StrictMode><h.ChatView {...h.props} /></StrictMode>, { container: host })
+      expect(marks(host)).toEqual(['none', 'none'])
+      // The scrollport keeps its scroll anchoring while the reader is away from the tail.
+      readerScroll(host, 100)
+      expect(marks(host)).toEqual(['none', null])
+      fireEvent.click(view.getByLabelText('回到底部'))
+      expect(marks(host)).toEqual(['none', 'none'])
+      expect(marks(outer)).toEqual([null, null])
+      view.unmount()
+      expect(marks(host)).toEqual([null, null])
+    } finally {
+      outer.remove()
+    }
+  })
+
   it('a remount restores the saved semantic row after width reflow', () => {
     const host = document.createElement('div')
     host.setAttribute('data-conversation-scroll', '')
@@ -4454,13 +5188,19 @@ describe('ChatView', () => {
     }
   })
 
-  it('paging button loads older and shows its busy label', () => {
+  it('paging button schedules an older request and shows its loading label', async () => {
     const h = makeHarness({ nodes: [user(5, 'later')] }, { hasMore: true })
     const view = render(<h.ChatView {...h.props} />)
     fireEvent.click(view.getByText('加载更早'))
+    expect(h.loadOlder).not.toHaveBeenCalled()
+    expect(view.getByRole('button', { name: '正在处理' }).hasAttribute('disabled')).toBe(false)
+    await historyFrame()
     expect(h.loadOlder).toHaveBeenCalledTimes(1)
-    act(() => { h.setSession({ loadingOlder: true }) })
-    expect(view.getByText('加载中…')).toBeTruthy()
+    const loading = view.getByRole('button', { name: '正在加载' })
+    expect(loading.hasAttribute('disabled')).toBe(false)
+    fireEvent.click(loading)
+    await historyFrame()
+    expect(h.loadOlder).toHaveBeenCalledTimes(1)
   })
 
   it('shows open error and loading states', () => {
@@ -4514,7 +5254,7 @@ describe('ChatView', () => {
     expect(ov.getByText('已完成')).toBeTruthy()
   })
 
-  it('renders /compact as one stateful disclosure from running through completion', () => {
+  it('renders /compact as one row from running through a completed checkpoint that opens in the Sidebar', () => {
     const running = command({
       commandId: 'cmd-compact' as CommandNode['commandId'],
       name: 'compact',
@@ -4541,15 +5281,29 @@ describe('ChatView', () => {
     expect(view.queryByText('正在压缩…')).toBeNull()
     expect(view.queryByText('上下文已压缩')).toBeNull()
     expect(view.getByText('已压缩 16 条历史记录（约 11309 tokens）')).toBeTruthy()
-    const row = view.getByRole('button', { name: /compact/ })
-    expect(row.getAttribute('aria-expanded')).toBe('false')
+    const row = view.getByRole('button', { name: /compact.*在侧栏查看压缩摘要/ })
+    expect(row.getAttribute('aria-expanded')).toBeNull()
+    expect(row.getAttribute('data-compaction-seq')).toBe('8')
     expect(row.querySelector('[data-compaction-icon="context"]')).not.toBeNull()
-    expect(row.querySelector('[data-compaction-disclosure="collapsed"]')).not.toBeNull()
-    expect(view.queryByText('保留的事实。')).toBeNull()
+    expect(row.querySelector('[data-compaction-icon="open"]')).not.toBeNull()
     fireEvent.click(row)
-    expect(row.getAttribute('aria-expanded')).toBe('true')
-    expect(row.querySelector('[data-compaction-disclosure="expanded"]')).not.toBeNull()
-    expect(view.getByRole('heading', { name: '压缩摘要' })).toBeTruthy()
+    expect(h.openCompaction).toHaveBeenCalledExactlyOnceWith(7, expect.any(AbortSignal))
+    expect(view.container.querySelector('[class*="compactionBody"]')).toBeNull()
+  })
+
+  it('disables compaction rows while no Sidebar tab type opens checkpoints and enables them live', () => {
+    const h = makeHarness({ nodes: [compaction({ seq: 12, summaryEventSeq: 11 })] })
+    h.setCompactionPreview(false)
+    const view = render(<h.ChatView {...h.props} />)
+    const row = view.getByRole('button', { name: /上下文已压缩/ })
+    expect(row).toHaveProperty('disabled', true)
+    expect(row.textContent).not.toContain('在侧栏查看压缩摘要')
+    fireEvent.click(row)
+    expect(h.openCompaction).not.toHaveBeenCalled()
+    act(() => { h.setCompactionPreview(true) })
+    expect(row).toHaveProperty('disabled', false)
+    fireEvent.click(row)
+    expect(h.openCompaction).toHaveBeenCalledExactlyOnceWith(11, expect.any(AbortSignal))
   })
 
   it('keeps /compact no-history and error settlements on the generic command row', () => {
@@ -4589,7 +5343,13 @@ describe('ChatView', () => {
     expect(icon?.querySelectorAll('path')).toHaveLength(1)
     expect(icon?.getAttribute('style')).toBeNull()
     expect(status?.querySelector('animate')).toBeNull()
+    // The running bit clears before the Turn closes: the status keeps its slot unseen and unannounced.
     act(() => { h.setSession({ running: false }) })
+    const held = column.querySelector<HTMLElement>('[data-chat-running]')
+    expect(held?.hasAttribute('data-holding')).toBe(true)
+    expect(held?.getAttribute('aria-hidden')).toBe('true')
+    expect(within(held!).queryByRole('status')).toBeNull()
+    act(() => { h.setChat({ turnEnds: new Map([[1, 2]]) }) })
     expect(column.querySelector('[data-chat-running]')).toBeNull()
   })
 
@@ -4615,4 +5375,22 @@ const fileDrag = { prepare: vi.fn(async () => ({ start: () => true, release: () 
 
 it('formats Portuguese elapsed minutes with numeric units', () => {
   expect(formatRunDuration(90_000, key => pt[key])).toBe('1m 30s')
+})
+
+it('does not infer menu targets from links or data attributes inside a plugin flow slot', () => {
+  const h = makeHarness()
+  const custom = vi.fn()
+  const view = render(<ChatView {...h.props} renderSlot={(key: string) => key === 'conversation.chat.aside' ? null : <>
+    <a href="https://example.com/plugin">Plugin link</a>
+    <button data-file-path="/plugin/private.txt">Undeclared file</button>
+    <button onContextMenu={(event) => {
+      event.preventDefault()
+      custom()
+    }}>Custom target</button>
+  </>} />)
+  expect(fireEvent.contextMenu(view.getByRole('link', { name: 'Plugin link' }))).toBe(true)
+  expect(fireEvent.contextMenu(view.getByRole('button', { name: 'Undeclared file' }))).toBe(true)
+  fireEvent.contextMenu(view.getByRole('button', { name: 'Custom target' }))
+  expect(custom).toHaveBeenCalledOnce()
+  expect(h.props.resolveFilePath).not.toHaveBeenCalled()
 })

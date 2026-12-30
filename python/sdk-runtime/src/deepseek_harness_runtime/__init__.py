@@ -6,12 +6,12 @@ Two runtime carriers coexist under ``runtime/``, both injected by the repo's
 - **exe (production)**: single-file Node executables named
   ``deepseek-harness-sdk-runtime-<platform>-<arch>`` for Linux/macOS and an
   ``.exe`` counterpart for Windows. Each has a sibling ripgrep executable;
-  macOS also uses a sibling ``-spawn-helper``. The target machine needs no
+  Linux includes ``-landlock-run`` and macOS includes ``-spawn-helper``. The target machine needs no
   Node installation.
 - **node (dev-only)**: the full deploy closure under ``runtime/node/``
   (``package.json`` + ``node_modules/``), executed as ``node
   runtime/node/runtime-bootstrap.mjs`` on a
-  system Node >= 24.9. It is the current checkout's source build, never
+  system Node ^24.22.3 || >=26.13.1. It is the current checkout's source build, never
   selected automatically, and excluded from wheel/sdist distributions.
 
 Both carriers execute the same dsh command grammar. The Python SDK selects the
@@ -60,7 +60,7 @@ def bundled_runtime_path() -> Path:
 
     Raises FileNotFoundError when the platform is unsupported, the executable
     has not been placed into this package, the ripgrep sidecar or download
-    manifest is missing, or the required macOS spawn helper is missing.
+    manifest is missing, or the platform helper is missing.
     Invalid download metadata raises ValueError. Missing executable messages name
     the acquisition routes (acquisition strategy is deliberately separate from
     this lookup interface, so an on-demand download can replace it without
@@ -84,6 +84,13 @@ def bundled_runtime_path() -> Path:
             f"deepseek-harness-runtime-bin is missing the ripgrep sidecar at {ripgrep}. "
             + _EXE_ACQUISITION_HINT
         )
+    if tag.startswith("linux-"):
+        launcher = Path(f"{path}-landlock-run")
+        if not launcher.is_file() or not os.access(launcher, os.X_OK):
+            raise FileNotFoundError(
+                f"deepseek-harness-runtime-bin needs an executable Landlock launcher at {launcher}. "
+                + _EXE_ACQUISITION_HINT
+            )
     if tag.startswith("macos-"):
         helper = Path(f"{path}-spawn-helper")
         if not helper.is_file():
@@ -147,7 +154,7 @@ def _node_launch_args() -> tuple[str, str]:
     node = shutil.which("node")
     if node is None:
         raise FileNotFoundError(
-            "the node runtime mode needs a system `node` (>=24.9) on PATH; "
+            "the node runtime mode needs a system `node` (^24.22.3 || >=26.13.1) on PATH; "
             "install Node.js or use the exe mode"
         )
     return (node, str(bin_js))
@@ -176,7 +183,7 @@ def download_office() -> Path:
 
 
 def download_primary_runtime() -> Path:
-    """Download locked CPython, libraries, Node, pnpm and skills into the resource cache.
+    """Download locked CPython, libraries, Node and pnpm into the resource cache.
 
     Return the absolute primary-runtime directory. This is independent of the
     Office engine download and does not copy resources into a Harness home.
