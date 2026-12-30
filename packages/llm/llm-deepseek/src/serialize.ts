@@ -13,6 +13,17 @@ function unsupported(type: string): never {
   throw new LlmError(`DeepSeek Messages cannot represent ${type}`, 'UNSUPPORTED_CONTENT')
 }
 
+/**
+ * Remove unpaired UTF-16 surrogates before they reach the wire. Text truncated by
+ * code unit (an ellipsis appended to a sliced emoji) leaves a lone high surrogate;
+ * `JSON.stringify` renders it as the syntactically valid escape `\ud83d`, but strict
+ * gateway parsers reject the whole body. Mirrors pi-ai's `sanitizeSurrogates`.
+ */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu
+function safeText(text: string): string {
+  return text.replace(LONE_SURROGATE, '')
+}
+
 /** Historical arguments that Messages cannot represent use empty input; durable content stays unchanged. */
 function toolInput(raw: string): Record<string, unknown> {
   let value: unknown
@@ -28,9 +39,9 @@ function assistant(message: Message, model: string, onReplayDegrade?: (reason: s
   const replay = readReplay(message, model, onReplayDegrade)
   return message.content.flatMap((block, index): WireBlock | WireBlock[] => {
     switch (block.type) {
-      case 'text': return block.text.length === 0 ? [] : { type: 'text', text: block.text }
+      case 'text': return block.text.length === 0 ? [] : { type: 'text', text: safeText(block.text) }
       case 'reasoning': return {
-        type: 'thinking', thinking: block.text,
+        type: 'thinking', thinking: safeText(block.text),
         ...replay?.[index]?.signature === undefined ? {} : { signature: replay[index].signature },
       }
       case 'tool-call': return { type: 'tool_use', id: block.id, name: block.name, input: toolInput(block.arguments) }
@@ -64,7 +75,7 @@ export function serialize(
   const model = connection.models.find(entry => entry.id === options.model)
   const inHistory = model?.systemPromptUpdate === 'in-history'
   const input = (blocks: readonly ContentBlock[]): WireInput[] => blocks.flatMap((block): WireInput[] => {
-    if (block.type === 'text') return block.text ? [{ type: 'text', text: block.text }] : []
+    if (block.type === 'text') return block.text ? [{ type: 'text', text: safeText(block.text) }] : []
     if (block.type === 'reasoning' || block.type === 'tool-call') return []
     if (block.type !== 'image') return unsupported(`user/tool-result content ${block.type}`)
     const version = images.get(block.attachment.attachmentId)
@@ -92,7 +103,7 @@ export function serialize(
     if (message.role === 'developer') {
       const content = message.content.flatMap((block): WireBlock[] => {
         switch (block.type) {
-          case 'text': return block.text.length === 0 ? [] : [{ type: 'text', text: block.text }]
+          case 'text': return block.text.length === 0 ? [] : [{ type: 'text', text: safeText(block.text) }]
           case 'tool-addition': return [{ type: 'tool_addition', tool: { type: 'tool_reference', name: block.toolName } }]
           case 'tool-removal': return [{ type: 'tool_removal', tool: { type: 'tool_reference', name: block.toolName } }]
           default: return unsupported(`developer content ${block.type}`)
@@ -106,7 +117,7 @@ export function serialize(
     }
     if (message.role === 'system') {
       if (message.content.some(block => block.type !== 'text')) return unsupported('non-text system message')
-      const text = extractTextContent(message.content, { separator: '\n\n', trim: true })
+      const text = safeText(extractTextContent(message.content, { separator: '\n\n', trim: true }))
       if (text.length === 0) continue
       if (inHistory && messages.length > 0) {
         systemUpdates.push({ role: 'system', content: [{ type: 'text', text }] })
@@ -148,7 +159,7 @@ export function serialize(
   if (!['off', 'low', 'high', 'max'].includes(effort) || (connection.defaults.thinking === 'disabled' && effort !== 'off')) {
     throw new LlmError(`DeepSeek Messages does not support reasoning effort ${effort}`, 'UNSUPPORTED_REASONING_EFFORT')
   }
-  const system = [options.system, historySystem].filter(Boolean).join('\n\n')
+  const system = safeText([options.system, historySystem].filter(Boolean).join('\n\n'))
   return {
     model: options.model, stream: true, messages,
     max_tokens: options.maxTokens ?? model?.maxTokens ?? connection.maxTokens,
